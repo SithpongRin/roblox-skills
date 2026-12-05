@@ -1,0 +1,2408 @@
+# Code pack: Roblox-style 3D story (Three.js + Remotion)
+
+Each section is one file; the heading is its path.
+
+## FILE: package.json
+
+````
+{
+  "name": "roblox-3d-story",
+  "private": true,
+  "scripts": {
+    "studio": "remotion studio src/index.tsx",
+    "sound": "python scripts/balloon-audio.py",
+    "render": "remotion render src/index.tsx Balloons out/film.mp4 --crf 19 --gl angle --concurrency 3 --timeout 240000"
+  },
+  "dependencies": {
+    "@react-three/fiber": "9.8.2",
+    "@remotion/cli": "4.0.548",
+    "@remotion/three": "4.0.548",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "remotion": "4.0.548",
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.2",
+    "@types/three": "0.180.0",
+    "typescript": "5.9.3"
+  }
+}
+````
+
+## FILE: tsconfig.json
+
+````
+{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"bundler","jsx":"react-jsx","strict":true,"noEmit":true,"skipLibCheck":true,"resolveJsonModule":true,"esModuleInterop":true},"include":["src"]}
+````
+
+## FILE: remotion.config.ts
+
+````
+import {Config} from '@remotion/cli/config';
+
+Config.setChromiumOpenGlRenderer('angle');
+Config.setVideoImageFormat('jpeg');
+Config.setJpegQuality(95);
+````
+
+## FILE: src/index.tsx
+
+````
+import React from 'react';
+import {Composition, registerRoot} from 'remotion';
+import {Balloons} from './balloons/Balloons';
+import {DURATION, FPS} from './balloons/timing';
+
+const Root: React.FC = () => (
+  <Composition id="Balloons" component={Balloons} durationInFrames={DURATION} fps={FPS} width={1080} height={1920} />
+);
+
+registerRoot(Root);
+````
+
+## FILE: src/balloons/Balloons.tsx
+
+````
+import React, {useLayoutEffect} from 'react';
+import {useThree} from '@react-three/fiber';
+import {ThreeCanvas} from '@remotion/three';
+import * as THREE from 'three';
+import {AbsoluteFill, Audio, staticFile, useCurrentFrame, useVideoConfig} from 'remotion';
+import {BED_CUTS, GARAGE_CUTS, MACRO_CUTS} from './cut';
+import {lens, Post} from './Post';
+import {KeyLights} from './lights';
+import {shotAt} from './shots';
+import {at, VOICE_END, WORDS} from './timing';
+
+const ease = (x: number) => x * x * (3 - 2 * x);
+
+/** [time, shake amplitude, zoom kick] */
+const HITS: [number, number, number][] = [
+  ...MACRO_CUTS.map((t): [number, number, number] => [t, 0.07, 0.07]),
+  ...BED_CUTS.map((t): [number, number, number] => [t, 0.012, 0.025]),
+  ...GARAGE_CUTS.map((t): [number, number, number] => [t, 0.022, 0.045]),
+  [at(40), 0.3, 0],
+  [at(68, 0.2), 0.06, 0],
+];
+
+const Rig: React.FC<{frame: number}> = ({frame}) => {
+  const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera;
+  const gl = useThree((s) => s.gl);
+  useLayoutEffect(() => {
+    const {shot, end, now} = shotAt(frame);
+    const k = Math.max(0, Math.min(1, (now - shot.start) / (end - shot.start)));
+    const m = shot.ease === 'out' ? 1 - Math.pow(1 - k, 2.6) : 0.35 * k + 0.65 * ease(k);
+    const mix = (a: number, b: number) => a + (b - a) * m;
+    const look = new THREE.Vector3(mix(shot.from[1][0], shot.to[1][0]), mix(shot.from[1][1], shot.to[1][1]), mix(shot.from[1][2], shot.to[1][2]));
+    camera.position.set(mix(shot.from[0][0], shot.to[0][0]), mix(shot.from[0][1], shot.to[0][1]), mix(shot.from[0][2], shot.to[0][2]));
+    // swing around the subject
+    if (shot.orbit) camera.position.sub(look).applyAxisAngle(new THREE.Vector3(0, 1, 0), (mix(shot.orbit[0], shot.orbit[1]) * Math.PI) / 180).add(look);
+    // slow hand-held drift, a small punch-in after each cut, shake and zoom kick on the hits
+    const since = now - shot.start;
+    camera.position.x += Math.sin(now * 1.3) * 0.035 + Math.sin(now * 2.9) * 0.012;
+    camera.position.y += Math.sin(now * 1.7 + 2) * 0.03;
+    let shake = 0;
+    let kick = 0;
+    for (const [t, a, z] of HITS) {
+      if (now >= t && now < t + 0.4) {
+        shake += a * (1 - (now - t) / 0.4) * (frame % 2 ? 1 : -1);
+        kick += z * Math.exp(-(now - t) * 11);
+      }
+    }
+    lens.focus = shot.focus ?? camera.position.distanceTo(look);
+    lens.blur = lens.focus > 15 ? 0.45 : 1;
+    camera.lookAt(look);
+    camera.rotateZ((shot.roll ? mix(shot.roll[0], shot.roll[1]) : 0) + Math.sin(now * 0.9) * 0.004);
+    camera.position.x += shake;
+    camera.position.y -= shake * 0.6;
+    camera.near = 0.3;
+    const fov = shot.fov ?? 50;
+    camera.fov = (fov + ((shot.fovTo ?? fov) - fov) * m) * (1 + 0.045 * Math.exp(-since * 9)) * (1 - kick);
+    camera.updateProjectionMatrix();
+    gl.toneMapping = THREE.NeutralToneMapping;
+    gl.toneMappingExposure = 1.02;
+  }, [frame, camera, gl]);
+  return null;
+};
+
+const Scene: React.FC<{frame: number}> = ({frame}) => {
+  const {i, shot, end, now} = shotAt(frame);
+  const t = Math.max(0, Math.min(1, (now - shot.start) / (end - shot.start)));
+  return (
+    <>
+      <Rig frame={frame} />
+      <Post />
+      <KeyLights frame={frame} />
+      <group key={i}>{shot.view({f: frame, t, now})}</group>
+    </>
+  );
+};
+
+const KEY = /^(lie|balloon|balloons|white|blue|black|never|dad|snip|garage|hundreds|fine|buddy|scared|three|honest|scissors)$/i;
+
+const Caption: React.FC<{now: number}> = ({now}) => {
+  let idx = -1;
+  while (idx + 1 < WORDS.length && WORDS[idx + 1].s <= now) idx++;
+  if (idx < 0 || now > VOICE_END + 0.5) return null;
+  const word = WORDS[idx];
+  const next = WORDS[idx + 1]?.s ?? VOICE_END + 0.5;
+  if (now > Math.min(next, word.s + 1.1)) return null;
+  const text = word.w.replace(/[.,!?:"“”]/g, '');
+  const grow = Math.min(1, (now - word.s) / 0.1);
+  const scale = 0.72 + 0.28 * grow + 0.09 * Math.sin(Math.PI * grow);
+  return (
+    <div style={{position: 'absolute', top: '72%', width: '100%', textAlign: 'center', fontFamily: '"Segoe UI Black", "Arial Black", sans-serif', fontWeight: 900, fontSize: 108,
+      color: KEY.test(text) ? '#ffe014' : '#ffffff', WebkitTextStroke: '18px #0b0b10', paintOrder: 'stroke fill', textShadow: '0 8px 18px rgba(0,0,0,.55)', transform: `scale(${scale})`}}>
+      {text}
+    </div>
+  );
+};
+
+export const Balloons: React.FC = () => {
+  const frame = useCurrentFrame();
+  const {width, height} = useVideoConfig();
+  const {shot, now} = shotAt(frame);
+  const since = now - shot.start;
+  const flash = shot.fade ? Math.max(0, 1 - since / (shot.fade === 'black' ? 0.5 : 0.3)) : 0;
+  const outro = Math.max(0, Math.min(1, (now - (VOICE_END + 1)) / 1.2));
+  const title = Math.max(0, Math.min(1, (now - (VOICE_END + 2)) / 0.6));
+  return (
+    <AbsoluteFill style={{background: '#000'}}>
+      <AbsoluteFill style={{filter: 'saturate(1.2) contrast(1.06) brightness(1.04)'}}>
+        <ThreeCanvas width={width} height={height} shadows camera={{fov: 50, near: 0.3, far: 500, position: [0, 6, 14]}}>
+          <Scene frame={frame} />
+        </ThreeCanvas>
+      </AbsoluteFill>
+      <AbsoluteFill style={{background: 'radial-gradient(ellipse 85% 70% at 50% 46%, rgba(0,0,0,0) 56%, rgba(5,3,12,.5) 100%)'}} />
+      <AbsoluteFill style={{background: shot.fade === 'white' ? '#fff8ea' : '#000', opacity: flash}} />
+      <Caption now={now} />
+      <AbsoluteFill style={{background: '#050408', opacity: outro}} />
+      <AbsoluteFill style={{justifyContent: 'center', alignItems: 'center', opacity: title, fontFamily: '"Segoe UI Black", "Arial Black", sans-serif', color: '#fff', fontSize: 96}}>
+        THE BALLOONS
+        <div style={{fontSize: 40, marginTop: 24, color: '#b9b6c9', fontFamily: '"Segoe UI", sans-serif'}}>What was your biggest lie?</div>
+      </AbsoluteFill>
+      <Audio src={staticFile('balloons.wav')} />
+    </AbsoluteFill>
+  );
+};
+````
+
+## FILE: src/balloons/Char.tsx
+
+````
+import React, {useMemo} from 'react';
+import * as THREE from 'three';
+import {RoundedBoxGeometry} from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import {B, BALLOON, BalloonBody, canvasTex, Rod, V3} from './kit';
+import {Decal, HairTufts} from './details';
+
+export type Face = 'smile' | 'happy' | 'neutral' | 'tired' | 'sad' | 'shock' | 'scared' | 'brave' | 'talk';
+export type Who = 'me' | 'dad' | 'mom' | 'teacher' | 'npcA' | 'npcB' | 'npcC';
+
+type Skin = {skin: string; shirt: string; accent: string; pants: string; shoes: string; hair: string; style: 'boy' | 'dad' | 'mom' | 'bun'; long: boolean; scale: number; glasses?: boolean};
+
+const SKINS: Record<Who, Skin> = {
+  me: {skin: '#ffd04a', shirt: '#ff5a36', accent: '#ffe6c7', pants: '#2b4f9e', shoes: '#f5f5f5', hair: '#3a2418', style: 'boy', long: false, scale: 0.76},
+  dad: {skin: '#ffc94a', shirt: '#2f6f6a', accent: '#245853', pants: '#3b3f52', shoes: '#4a3428', hair: '#241a15', style: 'dad', long: true, scale: 1.04},
+  mom: {skin: '#ffcf55', shirt: '#e0559b', accent: '#fff0f6', pants: '#45558f', shoes: '#ffffff', hair: '#6b3a22', style: 'mom', long: false, scale: 0.97},
+  teacher: {skin: '#e8ac72', shirt: '#6c4ab6', accent: '#f1e9ff', pants: '#38314d', shoes: '#222222', hair: '#b9bcc6', style: 'bun', long: true, scale: 0.98, glasses: true},
+  npcA: {skin: '#c98a5a', shirt: '#35a853', accent: '#d9f7df', pants: '#37474f', shoes: '#eeeeee', hair: '#1b1411', style: 'dad', long: false, scale: 0.95},
+  npcB: {skin: '#ffd9a0', shirt: '#f4b400', accent: '#fff3c4', pants: '#6d4c41', shoes: '#333333', hair: '#a8571d', style: 'mom', long: false, scale: 0.9},
+  npcC: {skin: '#f2bd7c', shirt: '#4285f4', accent: '#dbe8ff', pants: '#263238', shoes: '#dddddd', hair: '#2d1e16', style: 'boy', long: false, scale: 0.72},
+};
+
+const faceTex: Record<string, THREE.Texture> = {};
+const faceTexture = (face: Face, glasses?: boolean) =>
+  (faceTex[face + glasses] ??= canvasTex(256, 256, (c) => {
+    const ink = '#1c1210';
+    c.fillStyle = c.strokeStyle = ink;
+    c.lineCap = 'round';
+    const line = (w: number, f: () => void) => {
+      c.lineWidth = w;
+      c.beginPath();
+      f();
+      c.stroke();
+    };
+    const oval = (x: number, y: number, rx: number, ry: number, col = ink) => {
+      c.fillStyle = col;
+      c.beginPath();
+      c.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2);
+      c.fill();
+    };
+    for (const [x, side] of [[82, -1], [174, 1]] as const) {
+      if (face === 'happy') line(12, () => c.arc(x, 116, 21, Math.PI * 1.12, Math.PI * 1.88));
+      else if (face === 'shock' || face === 'scared') {
+        oval(x, 108, 25, 30, '#fff');
+        line(5, () => c.ellipse(x, 108, 25, 30, 0, 0, Math.PI * 2));
+        oval(x, 110, face === 'shock' ? 9 : 13, face === 'shock' ? 11 : 16);
+      } else {
+        oval(x, 108, 15, face === 'tired' ? 13 : 23);
+        oval(x - 5, face === 'tired' ? 104 : 98, 5, 6, '#fff');
+        if (face === 'tired') {
+          line(8, () => { c.moveTo(x - 24, 94); c.lineTo(x + 24, 94 + 4); });
+          c.strokeStyle = 'rgba(120,50,80,.5)';
+          line(7, () => c.arc(x, 118, 22, Math.PI * 0.2, Math.PI * 0.8));
+          c.strokeStyle = ink;
+        }
+      }
+      // brows
+      const inner = face === 'sad' || face === 'scared' ? -14 : face === 'brave' ? 10 : 0;
+      line(9, () => { c.moveTo(x + side * 24, 62 - (inner < 0 ? -4 : 0)); c.lineTo(x - side * 18, 62 + inner); });
+    }
+    c.strokeStyle = ink;
+    if (face === 'happy') {
+      c.fillStyle = ink;
+      c.beginPath();
+      c.arc(128, 158, 46, 0, Math.PI);
+      c.fill();
+      oval(128, 190, 24, 11, '#ff7a85');
+    } else if (face === 'shock') oval(128, 184, 22, 30);
+    else if (face === 'scared') line(10, () => { c.moveTo(94, 188); c.quadraticCurveTo(112, 166, 128, 184); c.quadraticCurveTo(144, 200, 164, 176); });
+    else if (face === 'sad') line(10, () => c.arc(128, 214, 38, Math.PI * 1.22, Math.PI * 1.78));
+    else if (face === 'neutral') line(10, () => { c.moveTo(104, 180); c.lineTo(152, 180); });
+    else if (face === 'talk') oval(128, 180, 22, 15);
+    else if (face === 'tired') line(10, () => { c.moveTo(106, 184); c.quadraticCurveTo(128, 175, 150, 186); });
+    else line(11, () => c.arc(128, 132, 54, Math.PI * 0.22, Math.PI * 0.78));
+    if (face === 'sad' || face === 'brave') {
+      oval(66, 150, 7, 13, '#8fd4ff');
+    }
+    if (face === 'smile' || face === 'happy') for (const x of [50, 206]) oval(x, 152, 17, 10, 'rgba(255,90,80,.35)');
+    if (glasses) {
+      c.strokeStyle = '#2a2233';
+      for (const x of [82, 174]) line(8, () => c.rect(x - 36, 78, 72, 58));
+      line(8, () => { c.moveTo(118, 100); c.lineTo(138, 100); });
+    }
+  }));
+
+const Hair: React.FC<{k: Skin}> = ({k}) => {
+  const c = k.hair;
+  const top = <B s={[1.34, 0.38, 1.3]} c={c} p={[0, 0.55, -0.02]} r={0.18} />;
+  if (k.style === 'dad')
+    return (
+      <>
+        {top}
+        <B s={[1.3, 0.75, 0.3]} c={c} p={[0, 0.2, -0.54]} r={0.12} />
+        <B s={[1.0, 0.24, 0.45]} c={c} p={[0.1, 0.7, 0.34]} r={0.12} rot={[0, 0, -0.08]} />
+      </>
+    );
+  if (k.style === 'boy')
+    return (
+      <>
+        {top}
+        <B s={[1.32, 0.85, 0.34]} c={c} p={[0, 0.14, -0.52]} r={0.15} />
+        {[-0.45, -0.1, 0.26, 0.55].map((x, i) => (
+          <B key={x} s={[0.42, 0.32, 0.42]} c={c} p={[x, 0.68 - (i % 2) * 0.06, 0.36]} r={0.15} rot={[0.2, 0.3 * i, -0.25 + i * 0.17]} />
+        ))}
+      </>
+    );
+  return (
+    <>
+      {top}
+      <B s={[1.36, k.style === 'mom' ? 1.6 : 0.9, 0.36]} c={c} p={[0, k.style === 'mom' ? -0.2 : 0.14, -0.54]} r={0.17} />
+      {[-0.64, 0.64].map((x) => (
+        <B key={x} s={[0.2, k.style === 'mom' ? 1.15 : 0.7, 0.85]} c={c} p={[x, k.style === 'mom' ? -0.02 : 0.2, -0.12]} r={0.1} />
+      ))}
+      <B s={[0.7, 0.2, 0.3]} c={c} p={[-0.25, 0.48, 0.56]} r={0.1} rot={[0, 0, 0.22]} />
+      {k.style === 'bun' ? <B s={[0.62, 0.55, 0.55]} c={c} p={[0, 0.75, -0.45]} r={0.27} /> : null}
+    </>
+  );
+};
+
+export type Arm = [number, number]; // [forward swing (negative = up/forward), outward]
+export type Balloon = {c: keyof typeof BALLOON; hand?: 'l' | 'r'; len?: number; dx?: number; dz?: number; k?: number};
+
+export type CharProps = {
+  who: Who; p: V3; yaw?: number; face?: Face; frame: number;
+  l?: Arm; r?: Arm; walk?: boolean; sit?: boolean; head?: V3;
+  balloons?: Balloon[]; marks?: boolean; hold?: 'scissors' | 'torch';
+  /** hand targets in character space (before yaw and scale): that arm bends at the elbow to reach it */
+  ik?: {l?: V3; r?: V3};
+  /** upper-body pitch around the hips (positive = lean forward) */
+  lean?: number;
+  /** props drawn in character space */
+  children?: React.ReactNode;
+};
+
+const SHOULDER = 2.75;
+const HIP = 1.38;
+const UPPER = 0.68;
+const FORE = 0.72;
+const DOWN = new THREE.Vector3(0, -1, 0);
+
+/** Two-bone IK: where the elbow and hand go so an arm from `s` reaches towards `t`. */
+const solveArm = (s: THREE.Vector3, t: THREE.Vector3, sx: number) => {
+  const dir = t.clone().sub(s);
+  const d = Math.max(0.3, Math.min(dir.length(), UPPER + FORE - 0.002));
+  dir.normalize();
+  const a = (UPPER * UPPER - FORE * FORE + d * d) / (2 * d);
+  const h = Math.sqrt(Math.max(0, UPPER * UPPER - a * a));
+  const pole = new THREE.Vector3(sx * 0.9, -0.55, -0.35);
+  pole.addScaledVector(dir, -pole.dot(dir)).normalize();
+  const elbow = s.clone().addScaledVector(dir, a).addScaledVector(pole, h);
+  const hand = s.clone().addScaledVector(dir, d);
+  return {
+    elbow,
+    upper: new THREE.Quaternion().setFromUnitVectors(DOWN, elbow.clone().sub(s).normalize()),
+    fore: new THREE.Quaternion().setFromUnitVectors(DOWN, hand.sub(elbow).normalize()),
+  };
+};
+
+const BentArm: React.FC<{k: Skin; sx: number; target: V3; marks?: boolean}> = ({k, sx, target, marks}) => {
+  const s = new THREE.Vector3(sx * 1.18, SHOULDER, 0);
+  const j = solveArm(s, new THREE.Vector3(...target), sx);
+  return (
+    <>
+      <group position={s} quaternion={j.upper}>
+        <B s={[0.7, k.long ? UPPER + 0.24 : 0.58, 0.76]} c={k.shirt} p={[0, k.long ? -UPPER / 2 : -0.18, 0]} r={0.14} />
+        {k.long ? null : <B s={[0.64, 0.34, 0.7]} c={k.skin} p={[0, -UPPER + 0.1, 0]} r={0.12} />}
+      </group>
+      <group position={j.elbow} quaternion={j.fore}>
+        <B s={[0.66, k.long ? 0.56 : 0.9, 0.72]} c={k.long ? k.shirt : k.skin} p={[0, k.long ? -0.2 : -0.36, 0]} r={0.14} />
+        <B s={[0.6, 0.36, 0.64]} c={k.skin} p={[0, -FORE + 0.1, 0]} r={0.13} />
+        {marks ? [0.4, 0.48, 0.57].map((y) => <B key={y} s={[0.63, 0.035, 0.67]} c="#d7263d" p={[0, -y, 0]} r={0.01} />) : null}
+      </group>
+    </>
+  );
+};
+
+export const Char: React.FC<CharProps> = ({who, p, yaw = 0, face = 'smile', frame, l, r, walk, sit, head = [0, 0, 0], balloons = [], marks, hold, ik, lean = 0, children}) => {
+  const k = SKINS[who];
+  const headGeo = useMemo(() => new RoundedBoxGeometry(1.22, 1.17, 1.17, 5, 0.34), []);
+  const w = walk ? Math.sin(frame * 0.42) : 0;
+  const idle = Math.sin(frame * 0.07) * 0.035;
+  const arms: Record<'l' | 'r', Arm> = {l: l ?? [-w * 0.7 + idle, 0.05], r: r ?? [w * 0.7 - idle, 0.05]};
+  const blink = (frame + who.length * 31) % 97 < 4 && (face === 'smile' || face === 'neutral');
+  const drop = sit ? -0.55 : 0;
+  const bob = walk ? Math.abs(Math.cos(frame * 0.42)) * 0.1 : Math.sin(frame * 0.07) * 0.015;
+
+  const hand = (side: 'l' | 'r'): V3 => {
+    const sx = side === 'l' ? -1 : 1;
+    const v = new THREE.Vector3(0, -1.3, 0).applyEuler(new THREE.Euler(arms[side][0], 0, sx * arms[side][1]));
+    v.add(new THREE.Vector3(sx * 1.18, SHOULDER + drop + bob, 0));
+    v.applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw).multiplyScalar(k.scale);
+    return [v.x, v.y, v.z];
+  };
+
+  return (
+    <group position={p}>
+      <group rotation={[0, yaw, 0]} scale={k.scale}>
+        {[-0.41, 0.41].map((x, i) => (
+          <group key={x} position={[x, 1.38 + drop, 0]} rotation={[sit ? -1.5 : (i ? -w : w) * 0.75, 0, 0]}>
+            <B s={[0.76, 1.12, 0.76]} c={k.pants} p={[0, -0.44, 0]} />
+            <B s={[0.8, 0.36, 0.92]} c={k.shoes} p={[0, -1.16, 0.08]} r={0.12} />
+            <B s={[0.82, 0.1, 0.94]} c="#6e6560" p={[0, -1.34, 0.08]} r={0.05} />
+            <B s={[0.83, 0.07, 0.5]} c={k.shirt} p={[0, -1.13, 0.14]} r={0.02} />
+            {[0.28, 0.42].map((z) => <B key={z} s={[0.4, 0.035, 0.06]} c="#3a3a44" p={[0, -0.97, z]} r={0.01} />)}
+            <B s={[0.79, 0.12, 0.79]} c={k.pants} p={[0, -0.9, 0]} r={0.03} />
+            <B s={[0.34, 0.36, 0.03]} c={k.pants} p={[0, -0.28, 0.385]} r={0.01} />
+          </group>
+        ))}
+        <group position={[0, drop + bob + HIP, 0]} rotation={[lean, 0, 0]}>
+        <group position={[0, -HIP, 0]}>
+          <B s={[1.62, 1.55, 0.84]} c={k.shirt} p={[0, 2.15, 0]} r={0.13} />
+          <B s={[0.62, 0.17, 0.87]} c={k.accent} p={[0, 2.85, 0]} />
+          <B s={[0.42, 0.2, 0.42]} c={k.skin} p={[0, 2.98, 0]} />
+          <B s={[1.66, 0.17, 0.88]} c="#2b2530" p={[0, 1.42, 0]} r={0.03} />
+          <B s={[0.24, 0.16, 0.05]} c="#e8c25a" p={[0, 1.42, 0.45]} r={0.02} metal={0.6} rough={0.3} />
+          <Decal who={who} />
+          {who === 'me' ? <B s={[1.65, 0.2, 0.87]} c={k.accent} p={[0, 2.3, 0]} r={0.03} /> : null}
+          {who === 'mom' || who === 'teacher' ? <B s={[1.66, 0.22, 0.88]} c={k.accent} p={[0, 1.52, 0]} r={0.03} /> : null}
+          {(['l', 'r'] as const).map((side) => {
+            const sx = side === 'l' ? -1 : 1;
+            const goal = ik?.[side];
+            if (goal) {
+              // character space -> leaning torso space
+              const t = new THREE.Vector3(goal[0], goal[1] - drop - bob - HIP, goal[2]).applyAxisAngle(new THREE.Vector3(1, 0, 0), -lean);
+              return <BentArm key={side} k={k} sx={sx} target={[t.x, t.y + HIP, t.z]} marks={marks} />;
+            }
+            return (
+              <group key={side} position={[sx * 1.18, SHOULDER, 0]} rotation={[arms[side][0], 0, sx * arms[side][1]]}>
+                <B s={[0.7, k.long ? 1.2 : 0.66, 0.78]} c={k.shirt} p={[0, k.long ? -0.48 : -0.21, 0]} />
+                <B s={[0.66, k.long ? 0.34 : 0.9, 0.72]} c={k.skin} p={[0, k.long ? -1.23 : -0.95, 0]} />
+                {marks ? [-1.09, -1.17, -1.27].map((y) => <B key={y} s={[0.69, 0.035, 0.75]} c="#d7263d" p={[0, y, 0]} r={0.01} />) : null}
+                {side === 'r' && hold === 'scissors' ? (
+                  <group position={[0, -1.5, 0.2]} rotation={[Math.PI / 2, 0, 0]}>
+                    <B s={[0.12, 0.06, 0.8]} c="#dfe6ee" p={[0.06, 0, 0.35]} rot={[0, 0.22 + 0.2 * Math.abs(Math.sin(frame * 0.18)), 0]} metal={0.7} rough={0.2} />
+                    <B s={[0.12, 0.06, 0.8]} c="#dfe6ee" p={[-0.06, 0, 0.35]} rot={[0, -0.22 - 0.2 * Math.abs(Math.sin(frame * 0.18)), 0]} metal={0.7} rough={0.2} />
+                    <B s={[0.5, 0.12, 0.3]} c="#e53935" p={[0, 0, -0.1]} />
+                  </group>
+                ) : null}
+                {side === 'r' && hold === 'torch' ? (
+                  <group position={[0, -1.45, 0.1]}>
+                    <B s={[0.3, 0.75, 0.3]} c="#455a64" />
+                    <B s={[0.44, 0.18, 0.44]} c="#fff3b0" p={[0, -0.45, 0]} glow={2} />
+                  </group>
+                ) : null}
+              </group>
+            );
+          })}
+          <group position={[0, 3.52, 0]} rotation={[
+            head[0] + Math.sin(frame * 0.05 + k.scale * 9) * 0.025 + (face === 'talk' ? Math.sin(frame * 0.7) * 0.06 : 0),
+            head[1] + Math.sin(frame * 0.023 + k.scale * 17) * 0.07,
+            head[2] + Math.sin(frame * 0.031 + k.scale * 5) * 0.03,
+          ]}>
+            <mesh geometry={headGeo} castShadow receiveShadow>
+              <meshStandardMaterial color={k.skin} roughness={0.55} />
+            </mesh>
+            <mesh position={[0, -0.02, 0.592]} scale={[1, blink ? 0.9 : 1, 1]}>
+              <planeGeometry args={[0.98, 0.98]} />
+              <meshStandardMaterial map={faceTexture(blink ? 'happy' : face, k.glasses)} transparent roughness={0.6} />
+            </mesh>
+            <Hair k={k} />
+            <HairTufts style={k.style} color={k.hair} />
+          </group>
+        </group>
+        </group>
+        {children}
+      </group>
+      {balloons.map((b, i) => {
+        const h = hand(b.hand ?? 'l');
+        const grow = b.k ?? 1;
+        if (grow <= 0.01) return null;
+        const len = (b.len ?? 3.2) * Math.min(1, 0.35 + grow * 0.65);
+        const top: V3 = [
+          h[0] + (b.dx ?? (b.hand === 'r' ? 0.5 : -0.5)) + Math.sin(frame * 0.045 + i * 2) * 0.16,
+          h[1] + len + Math.sin(frame * 0.06 + i) * 0.07,
+          h[2] + (b.dz ?? -0.2) + Math.cos(frame * 0.038 + i) * 0.12,
+        ];
+        return (
+          <group key={i}>
+            <Rod a={h} b={[top[0], top[1] - 0.85 * grow, top[2]]} c={b.c === 'black' ? '#8a8a99' : '#e8e8ee'} w={0.018} />
+            <BalloonBody p={top} c={BALLOON[b.c]} k={grow} />
+            <B s={[0.5, 0.1, 0.5]} c="#c62828" p={h} />
+          </group>
+        );
+      })}
+    </group>
+  );
+};
+````
+
+## FILE: src/balloons/Post.tsx
+
+````
+import React, {useEffect, useLayoutEffect, useMemo} from 'react';
+import {useFrame, useThree} from '@react-three/fiber';
+import * as THREE from 'three';
+import {RoomEnvironment} from 'three/examples/jsm/environments/RoomEnvironment.js';
+import {EffectComposer} from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import {OutputPass} from 'three/examples/jsm/postprocessing/OutputPass.js';
+import {FullScreenQuad, Pass} from 'three/examples/jsm/postprocessing/Pass.js';
+import {UnrealBloomPass} from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+
+/** Focus distance (world units) and blur strength, written by the camera rig every frame. */
+export const lens = {focus: 10, blur: 1};
+
+/**
+ * Renders the scene with a depth texture, then blurs by distance from the focus plane.
+ * Only opaque meshes write depth, so glow sprites and light cones never break the blur.
+ */
+class DofPass extends Pass {
+  rt: THREE.WebGLRenderTarget;
+  mat: THREE.ShaderMaterial;
+  quad: FullScreenQuad;
+  constructor(private scene: THREE.Scene, private camera: THREE.PerspectiveCamera, w: number, h: number) {
+    super();
+    this.rt = new THREE.WebGLRenderTarget(w, h, {type: THREE.HalfFloatType, samples: 4, depthTexture: new THREE.DepthTexture(w, h)});
+    this.mat = new THREE.ShaderMaterial({
+      uniforms: {
+        tColor: {value: this.rt.texture}, tDepth: {value: this.rt.depthTexture}, px: {value: new THREE.Vector2(1 / w, 1 / h)},
+        near: {value: 0.3}, far: {value: 500}, focus: {value: 10}, maxR: {value: h * 0.0085},
+      },
+      vertexShader: 'varying vec2 vUv; void main(){vUv=uv; gl_Position=vec4(position.xy,0.,1.);}',
+      fragmentShader: `
+        varying vec2 vUv; uniform sampler2D tColor; uniform sampler2D tDepth; uniform vec2 px;
+        uniform float near, far, focus, maxR;
+        float dist(vec2 uv){float z=texture2D(tDepth,uv).x; return (near*far)/(far-z*(far-near));}
+        float coc(float d){float s=(d-focus)/d; s=sign(s)*max(abs(s)-0.12,0.); return clamp(abs(s)*1.9,0.,1.)*maxR;}
+        void main(){
+          float d0=dist(vUv); float r0=coc(d0);
+          vec3 sum=texture2D(tColor,vUv).rgb; float w=1.;
+          for(int i=1;i<48;i++){
+            float a=float(i)*2.39996; float r=sqrt(float(i)/48.)*maxR;
+            vec2 uv=vUv+vec2(cos(a),sin(a))*r*px;
+            float d=dist(uv); float c=coc(d);
+            if(d>d0) c=min(c,r0*1.6);                 // blurry background never bleeds over a sharp subject
+            float k=smoothstep(r-1.5,r+1.5,c);
+            sum+=mix(sum/w,texture2D(tColor,uv).rgb,k); w+=1.;
+          }
+          gl_FragColor=vec4(sum/w,1.);
+        }`,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.quad = new FullScreenQuad(this.mat);
+  }
+  render(renderer: THREE.WebGLRenderer, writeBuffer: THREE.WebGLRenderTarget) {
+    renderer.setRenderTarget(this.rt);
+    renderer.clear();
+    renderer.render(this.scene, this.camera);
+    this.mat.uniforms.focus.value = lens.focus;
+    this.mat.uniforms.maxR.value = this.rt.height * 0.0085 * lens.blur;
+    renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+    this.quad.render(renderer);
+  }
+  dispose() {
+    this.rt.dispose();
+    this.mat.dispose();
+    this.quad.dispose();
+  }
+}
+
+export const Post: React.FC = () => {
+  const gl = useThree((s) => s.gl);
+  const scene = useThree((s) => s.scene);
+  const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera;
+  const size = useThree((s) => s.size);
+
+  // soft studio reflections so plastic and balloons look glossy
+  // (layout effect: it must be in place before the first frame is drawn)
+  useLayoutEffect(() => {
+    const pm = new THREE.PMREMGenerator(gl);
+    const env = pm.fromScene(new RoomEnvironment(), 0.04);
+    scene.environment = env.texture;
+    scene.environmentIntensity = 0.12;
+    return () => {
+      scene.environment = null;
+      env.dispose();
+      pm.dispose();
+    };
+  }, [gl, scene]);
+
+  const composer = useMemo(() => {
+    const dpr = gl.getPixelRatio();
+    const w = Math.round(size.width * dpr);
+    const h = Math.round(size.height * dpr);
+    const c = new EffectComposer(gl);
+    c.setPixelRatio(1);
+    c.setSize(w, h);
+    c.addPass(new DofPass(scene, camera, w, h));
+    c.addPass(new UnrealBloomPass(new THREE.Vector2(w, h), 0.18, 0.45, 1.25));
+    c.addPass(new OutputPass());
+    return c;
+  }, [gl, scene, camera, size.width, size.height]);
+  useEffect(() => () => composer.dispose(), [composer]);
+
+  useFrame(() => composer.render(), 1);
+  return null;
+};
+````
+
+## FILE: src/balloons/cut.tsx
+
+````
+/**
+ * The string-cutting performance. Everything is a pure function of time and a list of snip times:
+ * reach -> blades open wide -> strain -> snap -> string whips apart, balloon escapes, wrist drops,
+ * scissors hand flicks away -> shoulders sag -> a new balloon grows from the wrist.
+ */
+import React from 'react';
+import * as THREE from 'three';
+import {Char, CharProps} from './Char';
+import {B, BALLOON, BalloonBody, Glow, rand, Rod, Scissors, V3} from './kit';
+import CUTS from './cuts.json';
+import {at} from './timing';
+
+export const BED_CUTS = CUTS.bed.map(([i, o]) => at(i, o));
+export const GARAGE_CUTS = CUTS.garage.map(([i, o]) => at(i, o));
+export const MACRO_CUTS = CUTS.macro.map((i) => at(i, CUTS.macroDelay));
+
+const clamp = (x: number) => Math.max(0, Math.min(1, x));
+const smooth = (x: number) => {
+  const k = clamp(x);
+  return k * k * (3 - 2 * k);
+};
+const mix = (a: V3, b: V3, k: number): V3 => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+const add = (a: V3, b: V3, k = 1): V3 => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+const unit = (a: V3): V3 => {
+  const l = Math.hypot(...a);
+  return [a[0] / l, a[1] / l, a[2] / l];
+};
+
+// key positions for a seated body, character space
+const WRIST: V3 = [-0.45, 1.66, 1.0];
+const CUT: V3 = [-0.43, 2.22, 1.08];
+const REST: V3 = [0.98, 1.5, 0.74];
+const READY: V3 = [0.62, 2.3, 0.94];
+const HIT: V3 = [0.16, 2.2, 1.0];
+const FLICK: V3 = [0.78, 2.46, 0.82];
+const AIM: V3 = unit([-1, 0.02, 0.13]);
+const IDLE_AIM: V3 = unit([-0.2, -0.22, 0.95]);
+
+export const cutPose = (now: number, cuts: number[]) => {
+  let prev = -100;
+  let next = 1000;
+  for (const t of cuts) {
+    if (t <= now) prev = t;
+    else {
+      next = t;
+      break;
+    }
+  }
+  const since = now - prev;
+  const until = next - now;
+  const reach = smooth((1.05 - until) / 0.6);
+  const close = smooth((0.5 - until) / 0.3);
+  const strain = smooth((0.3 - until) / 0.15) * (until > 0.07 ? 1 : 0);
+  const hit = since < 1.2 ? Math.min(1, since / 0.07) * Math.exp(-since * 3.6) : 0;
+  const sag = smooth((since - 0.25) / 0.4) * (1 - smooth((since - 1) / 0.6));
+  const after = 1 - smooth((since - 0.35) / 0.6);
+
+  let r: V3 = since < 0.12 ? mix(HIT, FLICK, smooth(since / 0.12)) : mix(REST, FLICK, after);
+  r = mix(mix(r, READY, reach), HIT, close);
+  r = add(r, [Math.sin(now * 71) * 0.016, Math.sin(now * 57) * 0.012, 0], strain);
+
+  let open = 0.16 + 0.06 * Math.sin(now * 2.3);
+  open += (0.66 - open) * reach;
+  if (until < 0.085) open = 0.02 + 0.64 * clamp(until / 0.085);
+  if (since < 0.55) open = Math.min(open, 0.02 + 0.2 * smooth((since - 0.2) / 0.35) + reach * 0.5);
+
+  const l = add(WRIST, [0.012 * Math.sin(now * 47) * strain, 0.09 * reach - 0.24 * hit + 0.012 * Math.sin(now * 1.9), 0.04 * close - 0.06 * hit]);
+  return {
+    since, until, reach, close, hit, sag, open,
+    prev, l, r,
+    aim: unit(mix(IDLE_AIM, AIM, Math.max(reach, after))),
+    lean: 0.13 + 0.08 * close - 0.13 * hit + 0.09 * sag,
+    head: [0.2 + 0.13 * reach - 0.2 * hit + 0.16 * sag, -0.1 * reach + 0.08 * sag, 0.09 * close - 0.05 * sag] as V3,
+  };
+};
+
+type P = Omit<CharProps, 'ik' | 'l' | 'r' | 'balloons' | 'hold'> & {now: number; cuts: number[]; color?: 'black' | 'white'};
+
+export const Cutter: React.FC<P> = ({now, cuts, color = 'black', head, sit, ...rest}) => {
+  const s = cutPose(now, cuts);
+  const dy: V3 = [0, sit ? 0 : 0.55, 0];
+  const wrist = add(s.l, dy);
+  const cutAt = add(CUT, dy);
+  const hand = add(s.r, dy);
+  const string = color === 'black' ? '#c3c3d8' : '#f2f2f8';
+  const paint = BALLOON[color];
+
+  // the balloon still tied to the wrist (a new one swells up after each snip)
+  const grow = s.prev < 0 ? 1 : smooth((s.since - 0.42) / 0.7);
+  const sway: V3 = [Math.sin(now * 1.5) * 0.13, Math.sin(now * 2.1) * 0.05, Math.cos(now * 1.2) * 0.09];
+  const top = add(add(wrist, [-0.55 * grow, 0.75 + 2.05 * grow, 0.2]), sway, 1 - s.close);
+  const knot: V3 = [top[0], top[1] - 0.84 * grow, top[2]];
+  const bend = mix(mix(wrist, knot, 0.34), cutAt, s.close);
+
+  // the one that has just been cut loose
+  const fly: V3 = [0.5 * s.since, 1.3 * s.since + 3.4 * s.since * s.since, -0.4 * s.since];
+  const wasTop = add(add(WRIST, dy), [-0.45, 2.8, 0.2]);
+  const loose = s.since < 1.7;
+  const wag = Math.sin(s.since * 22) * 0.18 * Math.exp(-s.since * 3);
+  const looseEnd = add(add(cutAt, fly), [wag, 0.1 * s.since, 0]);
+
+  // stub left on the wrist: whips down to the side
+  const fall = smooth(s.since / 0.3) * 2.5 + wag * 2;
+  const stubEnd = add(wrist, [-Math.sin(fall) * 0.55, Math.cos(fall) * 0.55, 0.05]);
+
+  const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), new THREE.Vector3(...s.aim));
+  q.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), 0.55));
+  const pivot = add(hand, s.aim, 0.22);
+
+  return (
+    <Char {...rest} sit={sit} lean={s.lean} ik={{l: wrist, r: hand}} head={head ?? s.head}>
+      <B s={[0.5, 0.12, 0.5]} c="#c62828" p={wrist} />
+      {grow > 0.02 ? (
+        <>
+          <Rod a={wrist} b={bend} c={string} w={0.022} />
+          <Rod a={bend} b={knot} c={string} w={0.022} />
+          <BalloonBody p={top} c={paint} k={0.15 + 0.85 * grow} />
+        </>
+      ) : null}
+      {loose ? (
+        <>
+          <BalloonBody p={add(wasTop, fly)} c={paint} />
+          <Rod a={looseEnd} b={add(add(wasTop, fly), [0, -0.84, 0])} c={string} w={0.022} />
+        </>
+      ) : null}
+      {s.since < 0.7 ? <Rod a={wrist} b={stubEnd} c={string} w={0.022} /> : null}
+      {s.since < 0.45
+        ? Array.from({length: 9}, (_, i) => {
+            const v: V3 = [(rand(i + s.prev) - 0.5) * 3.4, (rand(i + 20) - 0.3) * 3, (rand(i + 40) - 0.3) * 2.4];
+            return <B key={i} s={[0.035, 0.12, 0.035]} c="#ffffff" glow={1.6} noShadow p={add(add(cutAt, v, s.since), [0, -3 * s.since * s.since, 0])} rot={[i, s.since * 14 + i, i * 2]} />;
+          })
+        : null}
+      {s.since < 0.22 ? <Glow p={add(cutAt, [0, 0, 0.15])} size={1.1 + s.since * 5} color="#fff0c8" o={0.95 * (1 - s.since / 0.22)} /> : null}
+      <group position={pivot} quaternion={q}>
+        <Scissors p={[0, 0, 0]} k={0.9} open={s.open} />
+      </group>
+    </Char>
+  );
+};
+
+/** Extreme close-up of one snip: blades slide in, hesitate, snap; the string springs apart. */
+export const MacroSnip: React.FC<{now: number; t: number; yaw: number}> = ({now, t, yaw}) => {
+  const dt = now - t;
+  const dir = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw));
+  const c: V3 = [0, 1.6, 0];
+  const slide = 1 - smooth((dt + 0.24) / 0.17);
+  let open = 0.42 + 0.2 * smooth((dt + 0.2) / 0.13);
+  if (dt > -0.07) open = Math.max(0.025, 0.62 * (-dt / 0.07));
+  if (dt > 0.3) open = 0.025 + 0.25 * smooth((dt - 0.3) / 0.4);
+  const push = smooth((dt + 0.14) / 0.14) * (dt < 0 ? 1 : 0);
+  const bent: V3 = add(c, [dir.x, 0, dir.z], 0.16 * push);
+  const cut = dt >= 0;
+  const snap = Math.max(0, dt);
+  const wag = Math.sin(snap * 26) * 0.3 * Math.exp(-snap * 4);
+  const upEnd: V3 = [wag, 1.6 + 0.15 + 2.2 * snap * Math.exp(-snap), snap * 0.3];
+  const downEnd: V3 = [-wag * 1.4 - snap * 0.5, 1.6 - 0.12 - 1.2 * snap * snap - 0.5 * snap, snap * 0.5];
+  const pivot = new THREE.Vector3(...c).addScaledVector(dir, -(0.5 * 2.2) - slide * 0.9 - 0.2 * snap);
+  return (
+    <>
+      <group position={pivot} rotation={[0, yaw, 0]}>
+        <group rotation={[0, 0, 0.5]}>
+          <Scissors p={[0, 0, 0]} k={2.2} open={open} />
+        </group>
+      </group>
+      {cut ? (
+        <>
+          <Rod a={upEnd} b={[upEnd[0] * 0.3, upEnd[1] + 8, 0]} c="#eeeef8" w={0.026} />
+          <Rod a={downEnd} b={[0, -4, 0]} c="#eeeef8" w={0.026} />
+        </>
+      ) : (
+        <>
+          <Rod a={bent} b={[0, 9, 0]} c="#eeeef8" w={0.026} />
+          <Rod a={bent} b={[0, -4, 0]} c="#eeeef8" w={0.026} />
+        </>
+      )}
+      {cut && snap < 0.5
+        ? Array.from({length: 14}, (_, i) => {
+            const v: V3 = [(rand(i + t) - 0.5) * 6, (rand(i + 20) - 0.4) * 5, (rand(i + 40) - 0.3) * 4];
+            return <B key={i} s={[0.03, 0.13, 0.03]} c="#ffffff" glow={1.5} noShadow p={add(add(c, v, snap), [0, -4 * snap * snap, 0])} rot={[i, snap * 16 + i, i * 2]} />;
+          })
+        : null}
+      {cut && snap < 0.25 ? <Glow p={[0, 1.6, 0.2]} size={2 + snap * 9} color="#fff0c8" o={0.85 * (1 - snap / 0.25)} /> : null}
+    </>
+  );
+};
+````
+
+## FILE: src/balloons/cuts.json
+
+````
+{
+  "_": "[phrase index, offset s] of every snip. Read by the animation (cut.tsx), the camera rig and scripts/balloon-audio.py.",
+  "macroDelay": 0.24,
+  "macro": [30, 31, 32],
+  "bed": [[6, 0.62], [7, 0.3], [7, 1.12]],
+  "garage": [[43, 0.6], [44, 1.4], [45, 0.95], [46, 0.55], [47, 0.7], [57, 1.4], [58, 0.9], [58, 2.3]]
+}
+````
+
+## FILE: src/balloons/details.tsx
+
+````
+import React, {useMemo} from 'react';
+import {B, canvasTex, rand} from './kit';
+
+const cache: Record<string, ReturnType<typeof canvasTex>> = {};
+/** Printed detail on the front of each shirt. */
+export const Decal: React.FC<{who: string}> = ({who}) => {
+  const tex = useMemo(() => (cache[who] ??= canvasTex(512, 480, (c) => {
+    c.lineCap = 'round';
+    const stitch = () => { c.strokeStyle = 'rgba(0,0,0,.28)'; c.lineWidth = 5; c.setLineDash([14, 12]); c.strokeRect(22, 22, 468, 436); c.setLineDash([]); };
+    stitch();
+    if (who === 'me') {
+      c.fillStyle = '#ffe14d'; c.beginPath();
+      [[280, 70], [160, 270], [250, 270], [200, 420], [360, 200], [265, 200], [330, 70]].forEach(([x, y], i) => (i ? c.lineTo(x, y) : c.moveTo(x, y)));
+      c.fill(); c.strokeStyle = '#7a2310'; c.lineWidth = 12; c.closePath(); c.stroke();
+    } else if (who === 'dad') {
+      c.strokeStyle = '#7fc7b6'; c.lineWidth = 16; for (const y of [130, 175]) { c.beginPath(); for (let x = 30; x <= 480; x += 30) c.lineTo(x, y + ((x / 30) % 2) * 22); c.stroke(); }
+      c.strokeStyle = '#163b35'; c.lineWidth = 9; c.strokeRect(120, 270, 272, 120); c.beginPath(); c.moveTo(256, 40); c.lineTo(256, 110); c.stroke();
+    } else if (who === 'mom' || who === 'npcB') {
+      c.fillStyle = '#fff'; for (let i = 0; i < 6; i++) { c.beginPath(); c.arc(256 + Math.cos(i) * 62, 220 + Math.sin(i) * 62, 42, 0, 7); c.fill(); }
+      c.fillStyle = '#ffd23f'; c.beginPath(); c.arc(256, 220, 44, 0, 7); c.fill();
+    } else {
+      c.strokeStyle = 'rgba(255,255,255,.75)'; c.lineWidth = 14; c.beginPath(); c.moveTo(256, 30); c.lineTo(256, 450); c.stroke();
+      c.fillStyle = 'rgba(255,255,255,.85)'; for (const y of [110, 220, 330]) { c.beginPath(); c.arc(292, y, 17, 0, 7); c.fill(); }
+      c.strokeRect(80, 120, 110, 100);
+    }
+  })), [who]);
+  return (
+    <mesh position={[0, 2.14, 0.428]}>
+      <planeGeometry args={[1.36, 1.24]} />
+      <meshStandardMaterial map={tex} transparent roughness={0.8} />
+    </mesh>
+  );
+};
+
+/** Chunky locks so hair is not one smooth cap. */
+export const HairTufts: React.FC<{style: string; color: string}> = ({style, color}) => (
+  <group>
+    {Array.from({length: 22}, (_, i) => {
+      const a = (i / 22) * Math.PI * 2;
+      const front = Math.cos(a) > 0.55;
+      const top = i % 3 === 0;
+      const s = 0.27 + rand(i + style.length) * 0.13;
+      return (
+        <B key={i} s={[s, s * 0.8, s]} c={color} r={s * 0.34}
+          p={[Math.sin(a) * (top ? 0.3 : 0.56), (top ? 0.76 : front ? 0.6 : 0.46) + rand(i) * 0.06, Math.cos(a) * (top ? 0.28 : 0.52) - 0.04]}
+          rot={[rand(i + 2) * 0.6, a, rand(i + 5) * 0.6 - 0.3]} />
+      );
+    })}
+  </group>
+);
+````
+
+## FILE: src/balloons/kit.tsx
+
+````
+import React, {useLayoutEffect, useMemo, useRef} from 'react';
+import * as THREE from 'three';
+import {RoundedBoxGeometry} from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+
+export type V3 = [number, number, number];
+
+export const rand = (i: number) => {
+  const x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+  return x - Math.floor(x);
+};
+
+export const B: React.FC<{s: V3; c: string; p?: V3; r?: number; rot?: V3; glow?: number; rough?: number; metal?: number; noShadow?: boolean}> = ({
+  s, c, p, r = 0.06, rot, glow = 0, rough = 0.62, metal = 0, noShadow,
+}) => {
+  const radius = Math.min(r, Math.min(...s) / 2.05);
+  const geo = useMemo(() => new RoundedBoxGeometry(s[0], s[1], s[2], 3, radius), [s[0], s[1], s[2], radius]);
+  return (
+    <mesh geometry={geo} position={p} rotation={rot} castShadow={!noShadow} receiveShadow>
+      <meshStandardMaterial color={c} roughness={rough} metalness={metal} emissive={glow ? c : '#000000'} emissiveIntensity={glow} />
+    </mesh>
+  );
+};
+
+export const canvasTex = (w: number, h: number, draw: (c: CanvasRenderingContext2D) => void) => {
+  const el = document.createElement('canvas');
+  el.width = w;
+  el.height = h;
+  draw(el.getContext('2d')!);
+  const t = new THREE.CanvasTexture(el);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+};
+
+export const Panel: React.FC<{w: number; h: number; p: V3; rot?: V3; draw: (c: CanvasRenderingContext2D) => void; id: string; unlit?: boolean}> = ({w, h, p, rot, draw, id, unlit}) => {
+  const tex = useMemo(() => canvasTex(512, Math.round((512 * h) / w), draw), [id]);
+  return (
+    <mesh position={p} rotation={rot}>
+      <planeGeometry args={[w, h]} />
+      {unlit ? <meshBasicMaterial map={tex} transparent toneMapped={false} /> : <meshStandardMaterial map={tex} transparent roughness={0.9} />}
+    </mesh>
+  );
+};
+
+let glowTex: THREE.Texture | null = null;
+export const Glow: React.FC<{p: V3; size: number; color: string; o?: number}> = ({p, size, color, o = 0.7}) => {
+  glowTex ??= canvasTex(256, 256, (c) => {
+    const g = c.createRadialGradient(128, 128, 0, 128, 128, 128);
+    g.addColorStop(0, 'rgba(255,255,255,1)');
+    g.addColorStop(0.25, 'rgba(255,255,255,.45)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    c.fillStyle = g;
+    c.fillRect(0, 0, 256, 256);
+  });
+  return (
+    <sprite position={p} scale={[size, size, 1]}>
+      <spriteMaterial map={glowTex} color={color} opacity={o} blending={THREE.AdditiveBlending} depthWrite={false} transparent />
+    </sprite>
+  );
+};
+
+/** Thin rod between two points (balloon strings, rails). */
+export const Rod: React.FC<{a: V3; b: V3; c: string; w?: number}> = ({a, b, c, w = 0.025}) => {
+  const va = new THREE.Vector3(...a);
+  const d = new THREE.Vector3(...b).sub(va);
+  const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.clone().normalize());
+  const mid = va.addScaledVector(d, 0.5);
+  return (
+    <mesh position={mid} quaternion={q}>
+      <cylinderGeometry args={[w, w, d.length(), 6]} />
+      <meshStandardMaterial color={c} roughness={0.8} />
+    </mesh>
+  );
+};
+
+export const BALLOON = {white: '#f4f6ff', blue: '#2f7dff', black: '#15151c', red: '#ff3b4e'};
+
+/** Violet rim light on the black balloons so each one reads against the dark. */
+export const rimGlow = (shader: {fragmentShader: string}) => {
+  shader.fragmentShader = shader.fragmentShader.replace(
+    '#include <emissivemap_fragment>',
+    '#include <emissivemap_fragment>\n  totalEmissiveRadiance += vec3(0.16,0.08,0.40) * pow(1.0 - saturate(dot(normal, normalize(vViewPosition))), 3.4);',
+  );
+};
+
+export const BalloonBody: React.FC<{p: V3; c: string; k?: number}> = ({p, c, k = 1}) => (
+  <group position={p} scale={k}>
+    <mesh scale={[1, 1.18, 1]} castShadow>
+      <sphereGeometry args={[0.72, 28, 20]} />
+      <meshStandardMaterial color={c} roughness={0.18} metalness={0.15} emissive={c} emissiveIntensity={c === BALLOON.black ? 0 : 0.12} onBeforeCompile={c === BALLOON.black ? rimGlow : undefined} customProgramCacheKey={() => (c === BALLOON.black ? 'rim' : 'plain')} />
+    </mesh>
+    <mesh position={[0, -0.9, 0]}>
+      <coneGeometry args={[0.13, 0.18, 10]} />
+      <meshStandardMaterial color={c} roughness={0.3} />
+    </mesh>
+    <mesh position={[-0.28, 0.36, 0.58]} scale={[0.1, 0.18, 0.05]}>
+      <sphereGeometry args={[1, 10, 8]} />
+      <meshBasicMaterial color="#ffffff" transparent opacity={c === BALLOON.black ? 0.45 : 0.85} />
+    </mesh>
+  </group>
+);
+
+/** A ceiling packed with black balloons. count grows for reveals. */
+export const BalloonCloud: React.FC<{frame: number; count: number; w: number; d: number; y: number}> = ({frame, count, w, d, y}) => {
+  const balls = useRef<THREE.InstancedMesh>(null);
+  const strings = useRef<THREE.InstancedMesh>(null);
+  useLayoutEffect(() => {
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    for (let i = 0; i < count; i++) {
+      const x = (rand(i) - 0.5) * w;
+      const z = (rand(i + 500) - 0.5) * d;
+      const yy = y - rand(i + 900) * 1.9 + Math.sin(frame * 0.035 + i) * 0.09;
+      const s = 0.75 + rand(i + 77) * 0.4;
+      m.compose(new THREE.Vector3(x, yy, z), q, new THREE.Vector3(s, s * 1.18, s));
+      balls.current!.setMatrixAt(i, m);
+      const len = 0.8 + rand(i + 33) * 2.2;
+      m.compose(new THREE.Vector3(x, yy - 0.8 * s - len / 2, z), q, new THREE.Vector3(1, len, 1));
+      strings.current!.setMatrixAt(i, m);
+    }
+    for (const r of [balls, strings]) {
+      r.current!.count = count;
+      r.current!.instanceMatrix.needsUpdate = true;
+      r.current!.computeBoundingSphere();
+    }
+  }, [frame, count, w, d, y]);
+  return (
+    <group>
+      <instancedMesh ref={balls} args={[undefined, undefined, 360]} frustumCulled={false}>
+        <sphereGeometry args={[0.72, 20, 14]} />
+        <meshStandardMaterial color="#1d1d2b" roughness={0.12} metalness={0.45} emissive="#07060f" envMapIntensity={2.2} onBeforeCompile={rimGlow} customProgramCacheKey={() => 'rim'} />
+      </instancedMesh>
+      <instancedMesh ref={strings} args={[undefined, undefined, 360]} frustumCulled={false}>
+        <cylinderGeometry args={[0.009, 0.009, 1, 4]} />
+        <meshStandardMaterial color="#3d3d4c" />
+      </instancedMesh>
+    </group>
+  );
+};
+
+export const Scissors: React.FC<{p: V3; rot?: V3; k?: number; open?: number}> = ({p, rot, k = 1, open = 0.35}) => (
+  <group position={p} rotation={rot} scale={k}>
+    {[1, -1].map((s) => (
+      <group key={s} rotation={[0, s * open, 0]}>
+        <B s={[0.13, 0.06, 0.95]} c="#dfe6ee" p={[0, s * 0.03, 0.45]} metal={0.7} rough={0.25} r={0.02} />
+        <mesh position={[s * 0.1, s * 0.03, -0.22]} rotation={[Math.PI / 2, 0, 0]}>
+          <torusGeometry args={[0.18, 0.062, 8, 18]} />
+          <meshStandardMaterial color="#e53935" roughness={0.4} />
+        </mesh>
+      </group>
+    ))}
+  </group>
+);
+````
+
+## FILE: src/balloons/lights.tsx
+
+````
+import React, {useMemo} from 'react';
+import * as THREE from 'three';
+import {shotAt} from './shots';
+import {at} from './timing';
+
+type Mood = {fill: string; fi: number; rim: string; ri: number};
+const DAY: Mood = {fill: '#fff1de', fi: 0.55, rim: '#ffd08a', ri: 1.7};
+const NIGHT: Mood = {fill: '#9fb4ff', fi: 0.55, rim: '#5f8bff', ri: 2.4};
+const GARAGE: Mood = {fill: '#cfd6ff', fi: 0.5, rim: '#a06bff', ri: 2.6};
+
+const moodAt = (now: number): Mood => {
+  if (now < at(6)) return DAY;
+  if (now < at(8)) return NIGHT;
+  if (now < at(28)) return DAY;
+  if (now < at(40)) return NIGHT;
+  if (now >= at(54) && now < at(55)) return DAY;
+  if (now >= at(55) && now < at(56)) return NIGHT;
+  if (now >= at(56) && now < at(57)) return DAY;
+  return GARAGE;
+};
+
+/** A soft fill from the camera side and a coloured rim from behind the subject, aimed anew for every shot. */
+export const KeyLights: React.FC<{frame: number}> = ({frame}) => {
+  const {shot, now} = shotAt(frame);
+  const m = moodAt(now);
+  const target = useMemo(() => new THREE.Object3D(), []);
+  const look = new THREE.Vector3(...shot.to[1]);
+  const view = new THREE.Vector3(...shot.to[0]).sub(look).setY(0).normalize();
+  const side = new THREE.Vector3(view.z, 0, -view.x);
+  target.position.copy(look);
+  target.updateMatrixWorld();
+  const fill = look.clone().addScaledVector(view, 10).addScaledVector(side, 5).add(new THREE.Vector3(0, 4, 0));
+  const rim = look.clone().addScaledVector(view, -7).addScaledVector(side, -6).add(new THREE.Vector3(0, 7, 0));
+  return (
+    <>
+      <primitive object={target} />
+      <directionalLight position={fill} target={target} color={m.fill} intensity={m.fi} />
+      <directionalLight position={rim} target={target} color={m.rim} intensity={m.ri} />
+    </>
+  );
+};
+````
+
+## FILE: src/balloons/props.tsx
+
+````
+import React, {useMemo} from 'react';
+import * as THREE from 'three';
+import {B, canvasTex, Glow, Panel, rand, V3} from './kit';
+
+export const Cloud: React.FC<{p: V3; k: number}> = ({p, k}) => (
+  <group position={p} scale={k}>
+    {[[0, 0, 0, 3.4], [3.2, -0.4, 0, 2.5], [-3.1, -0.5, 0.3, 2.3], [1.2, 1.4, 0, 2.3]].map((b, i) => (
+      <mesh key={i} position={[b[0], b[1], b[2]]} scale={[1, 0.62, 0.8]}>
+        <icosahedronGeometry args={[b[3], 2]} />
+        <meshStandardMaterial color="#fff4e8" emissive="#c9a58f" emissiveIntensity={0.45} fog={false} roughness={1} />
+      </mesh>
+    ))}
+  </group>
+);
+
+export const Flowers: React.FC<{p: V3; seed: number}> = ({p, seed}) => (
+  <group position={p}>
+    {Array.from({length: 7}, (_, i) => (
+      <group key={i} position={[(rand(seed * 9 + i) - 0.5) * 0.8, 0, (i - 3) * 0.55]}>
+        <B s={[0.08, 0.5, 0.08]} c="#3f8f35" p={[0, 0.25, 0]} noShadow />
+        <B s={[0.3, 0.2, 0.3]} c={['#ff5c7a', '#ffd23f', '#ffffff', '#b57bff'][(seed + i) % 4]} p={[0, 0.55, 0]} r={0.1} noShadow />
+      </group>
+    ))}
+  </group>
+);
+
+export const Shelf: React.FC<{p: V3; seed: number}> = ({p, seed}) => (
+  <group position={p}>
+    <B s={[3.2, 0.18, 0.8]} c="#8a5c3a" />
+    {Array.from({length: 8}, (_, i) => {
+      const h = 0.55 + rand(seed + i) * 0.55;
+      return <B key={i} s={[0.24 + rand(seed + i + 30) * 0.12, h, 0.55]} c={['#d9534f', '#5bc0de', '#f0ad4e', '#5cb85c', '#8e6cc8'][(seed + i) % 5]} p={[-1.35 + i * 0.36, h / 2 + 0.09, 0]} r={0.03} />;
+    })}
+  </group>
+);
+
+export const Rug: React.FC<{p: V3; w: number; d: number; color: string}> = ({p, w, d, color}) => (
+  <group position={p}>
+    <B s={[w, 0.04, d]} c="#e8d9bd" noShadow />
+    <B s={[w - 0.5, 0.05, d - 0.5]} c={color} noShadow />
+    <B s={[w - 1.8, 0.06, d - 1.8]} c="#e8d9bd" noShadow />
+    <B s={[w - 2.1, 0.07, d - 2.1]} c={color} noShadow />
+  </group>
+);
+
+export const Poster: React.FC<{p: V3; text: string; color: string}> = ({p, text, color}) => (
+  <Panel id={'poster' + text} w={2.4} h={3} p={p} draw={(c) => {
+    c.fillStyle = '#f7f1e3'; c.fillRect(0, 0, 512, 640);
+    c.fillStyle = color; c.fillRect(30, 30, 452, 580);
+    c.fillStyle = '#ffe27a'; c.beginPath(); c.arc(256, 250, 110, 0, 7); c.fill();
+    c.fillStyle = '#fff'; c.textAlign = 'center'; c.font = '900 96px "Arial Black"'; c.fillText(text, 256, 520);
+  }} />
+);
+
+const brickCache: Record<string, THREE.Texture> = {};
+export const Bricks: React.FC<{p: V3; w: number; h: number; rot?: V3}> = ({p, w, h, rot}) => {
+  const tex = useMemo(() => {
+    return (brickCache[w + 'x' + h] ??= (() => {
+      const t = canvasTex(1024, 1024, (c) => {
+        c.fillStyle = '#4a4458'; c.fillRect(0, 0, 1024, 1024);
+        for (let y = 0; y < 16; y++)
+          for (let x = -1; x < 9; x++) {
+            const v = rand(y * 31 + x + 5);
+            c.fillStyle = `rgb(${104 + v * 34},${80 + v * 22},${98 + v * 22})`;
+            c.fillRect(x * 128 + (y % 2) * 64 + 4, y * 64 + 4, 120, 56);
+          }
+      });
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      t.repeat.set(w / 10, h / 9);
+      return t;
+    })());
+  }, [w, h]);
+  return (
+    <mesh position={p} rotation={rot} receiveShadow>
+      <planeGeometry args={[w, h]} />
+      <meshStandardMaterial map={tex} bumpMap={tex} bumpScale={2} roughness={0.95} />
+    </mesh>
+  );
+};
+
+/** Slow floating dust that catches the light. */
+export const Motes: React.FC<{frame: number; p: V3; s: V3; color: string; n: number}> = ({frame, p, s, color, n}) => (
+  <group position={p}>
+    {Array.from({length: n}, (_, i) => (
+      <Glow key={i} color={color} size={0.07 + rand(i + 4) * 0.1} o={0.35 + 0.35 * Math.sin(frame * 0.05 + i)}
+        p={[(rand(i) - 0.5) * s[0] + Math.sin(frame * 0.01 + i) * 0.5, ((rand(i + 100) + frame * 0.0006 * (0.5 + rand(i + 7))) % 1 - 0.5) * s[1], (rand(i + 200) - 0.5) * s[2]]} />
+    ))}
+  </group>
+);
+````
+
+## FILE: src/balloons/props2.tsx
+
+````
+import React, {useMemo} from 'react';
+import * as THREE from 'three';
+import {B, canvasTex, Glow, rand, V3} from './kit';
+
+const cache: Record<string, THREE.Texture> = {};
+const tiled = (key: string, rx: number, ry: number, draw: (c: CanvasRenderingContext2D) => void) =>
+  (cache[key] ??= (() => {
+    const t = canvasTex(512, 512, draw);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(rx, ry);
+    return t;
+  })());
+
+export const WoodFloor: React.FC<{w: number; d: number; base: string; line: string}> = ({w, d, base, line}) => {
+  const tex = useMemo(() => tiled('wood' + base + w, w / 6, d / 6, (c) => {
+    c.fillStyle = base; c.fillRect(0, 0, 512, 512);
+    for (let x = 0; x < 6; x++) {
+      c.fillStyle = `rgba(${rand(x) > 0.5 ? '255,230,200' : '40,15,5'},${0.06 + rand(x + 3) * 0.1})`;
+      c.fillRect(x * 85.33, 0, 85.33, 512);
+      c.fillStyle = line; c.fillRect(x * 85.33, 0, 4, 512); c.fillRect(x * 85.33, rand(x + 9) * 480, 85, 4);
+      c.strokeStyle = 'rgba(60,25,10,.22)'; c.lineWidth = 2;
+      for (let i = 0; i < 5; i++) { c.beginPath(); const u = x * 85 + 10 + rand(x * 9 + i) * 65; c.moveTo(u, 0); c.bezierCurveTo(u + 14, 170, u - 14, 340, u, 512); c.stroke(); }
+    }
+  }), [w, d, base, line]);
+  return (
+    <mesh position={[0, 0.03, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+      <planeGeometry args={[w, d]} />
+      <meshStandardMaterial map={tex} roughness={0.45} />
+    </mesh>
+  );
+};
+
+export const WallPaper: React.FC<{w: number; d: number; h: number; base: string}> = ({w, d, h, base}) => {
+  const make = (len: number) => tiled('paper' + base + len, len / 4, h / 4, (c) => {
+    c.fillStyle = base; c.fillRect(0, 0, 512, 512);
+    for (let x = 0; x < 8; x++) { c.fillStyle = 'rgba(255,255,255,.11)'; c.fillRect(x * 64 + 8, 0, 26, 512); c.fillStyle = 'rgba(0,0,0,.12)'; c.fillRect(x * 64 + 46, 0, 3, 512); }
+  });
+  const back = useMemo(() => make(w), [w, h, base]);
+  const side = useMemo(() => make(d), [d, h, base]);
+  const wall = (len: number, tex: THREE.Texture, p: V3, ry: number) => (
+    <mesh position={p} rotation={[0, ry, 0]} receiveShadow>
+      <planeGeometry args={[len, h]} />
+      <meshStandardMaterial map={tex} roughness={0.9} />
+    </mesh>
+  );
+  return (
+    <>
+      {wall(w, back, [0, h / 2, -d / 2 + 0.01], 0)}
+      {wall(d, side, [-w / 2 + 0.01, h / 2, 0], Math.PI / 2)}
+      {wall(d, side, [w / 2 - 0.01, h / 2, 0], -Math.PI / 2)}
+    </>
+  );
+};
+
+export const StreetLamp: React.FC<{p: V3; side: number}> = ({p, side}) => (
+  <group position={p}>
+    <B s={[0.18, 5.6, 0.18]} c="#2c3140" p={[0, 2.8, 0]} />
+    <B s={[1.1, 0.16, 0.16]} c="#2c3140" p={[-side * 0.5, 5.55, 0]} />
+    <B s={[0.55, 0.35, 0.4]} c="#2c3140" p={[-side * 1, 5.4, 0]} />
+    <B s={[0.4, 0.12, 0.3]} c="#ffe6a8" p={[-side * 1, 5.18, 0]} glow={1.4} />
+  </group>
+);
+export const Hydrant: React.FC<{p: V3}> = ({p}) => (
+  <group position={p}>
+    <B s={[0.5, 0.9, 0.5]} c="#d7342c" p={[0, 0.45, 0]} r={0.22} rough={0.35} />
+    <B s={[0.85, 0.22, 0.24]} c="#b92b24" p={[0, 0.55, 0]} r={0.1} />
+    <B s={[0.34, 0.25, 0.34]} c="#e8453b" p={[0, 1, 0]} r={0.15} />
+  </group>
+);
+export const PostBox: React.FC<{p: V3}> = ({p}) => (
+  <group position={p}>
+    <B s={[0.18, 1.4, 0.18]} c="#6b4a33" p={[0, 0.7, 0]} />
+    <B s={[0.7, 0.65, 1]} c="#2f62c9" p={[0, 1.65, 0]} r={0.3} />
+    <B s={[0.07, 0.6, 0.12]} c="#e5392f" p={[0.4, 1.95, -0.2]} />
+  </group>
+);
+export const Plant: React.FC<{p: V3; k: number}> = ({p, k}) => (
+  <group position={p} scale={k}>
+    <B s={[0.8, 0.75, 0.8]} c="#c8623c" p={[0, 0.38, 0]} r={0.16} />
+    {Array.from({length: 14}, (_, i) => (
+      <B key={i} s={[0.2, 0.75, 0.07]} c={i % 2 ? '#3f9a48' : '#5cb856'} r={0.03}
+        p={[Math.sin(i * 2.4) * 0.28, 1 + rand(i) * 0.35, Math.cos(i * 2.4) * 0.28]} rot={[Math.cos(i * 2.4) * 0.6, i, -Math.sin(i * 2.4) * 0.6]} />
+    ))}
+  </group>
+);
+export const Curtains: React.FC<{p: V3; w: number; h: number; color: string}> = ({p, w, h, color}) => (
+  <group position={p}>
+    <B s={[w + 1.5, 0.14, 0.14]} c="#6b4a33" p={[0, h / 2 + 0.45, 0.1]} />
+    {[-1, 1].map((s) => [0, 1, 2].map((i) => (
+      <B key={`${s}${i}`} s={[0.3, h + 0.8, 0.26 - i * 0.03]} c={color} p={[s * (w / 2 + 0.12 + i * 0.24), 0, 0.1 + (i % 2) * 0.1]} r={0.12} />
+    )))}
+  </group>
+);
+export const Pendant: React.FC<{p: V3}> = ({p}) => (
+  <group position={p}>
+    <B s={[0.05, 3.4, 0.05]} c="#333" p={[0, 1.9, 0]} noShadow />
+    <mesh>
+      <coneGeometry args={[0.9, 0.65, 24, 1, true]} />
+      <meshStandardMaterial color="#e8b54a" side={THREE.DoubleSide} emissive="#6a4410" />
+    </mesh>
+    <mesh position={[0, -0.2, 0]}>
+      <sphereGeometry args={[0.22, 16, 12]} />
+      <meshBasicMaterial color="#fff3cf" />
+    </mesh>
+    <Glow p={[0, -0.4, 0]} size={2.4} color="#ffcf7a" o={0.35} />
+    <pointLight position={[0, -0.8, 0]} color="#ffcf8a" intensity={14} distance={10} />
+  </group>
+);
+export const Lamp: React.FC<{p: V3}> = ({p}) => (
+  <group position={p}>
+    <B s={[0.45, 0.16, 0.45]} c="#c9a24a" p={[0, 0.08, 0]} />
+    <B s={[0.1, 0.7, 0.1]} c="#c9a24a" p={[0, 0.45, 0]} />
+    <mesh position={[0, 1.05, 0]}>
+      <cylinderGeometry args={[0.34, 0.55, 0.65, 24, 1, true]} />
+      <meshStandardMaterial color="#ffdca0" emissive="#ff9d3c" emissiveIntensity={1.1} side={THREE.DoubleSide} />
+    </mesh>
+    <Glow p={[0, 1.1, 0.5]} size={2.2} color="#ffab55" o={0.2} />
+    <pointLight position={[-0.2, 1.8, 1.4]} color="#ffa24d" intensity={15} distance={13} />
+  </group>
+);
+export const Tyres: React.FC<{p: V3}> = ({p}) => (
+  <group position={p}>
+    {[0, 1, 2, 3].map((i) => (
+      <mesh key={i} position={[rand(i) * 0.2, 0.3 + i * 0.56, 0]} rotation={[Math.PI / 2, 0, 0]} castShadow>
+        <torusGeometry args={[0.85, 0.29, 14, 28]} />
+        <meshStandardMaterial color="#17161c" roughness={0.65} />
+      </mesh>
+    ))}
+  </group>
+);
+export const Cans: React.FC<{p: V3}> = ({p}) => (
+  <group position={p}>
+    {[0, 1, 2, 3, 4].map((i) => (
+      <mesh key={i} position={[(i - 2) * 0.72, 0.42, rand(i) * 0.4]} castShadow>
+        <cylinderGeometry args={[0.28, 0.28, 0.7 + rand(i + 3) * 0.2, 20]} />
+        <meshStandardMaterial color={['#d9534f', '#e6b422', '#3f8fd0', '#7ac06a', '#c9c9d4'][i]} metalness={0.55} roughness={0.3} />
+      </mesh>
+    ))}
+  </group>
+);
+````
+
+## FILE: src/balloons/sets.tsx
+
+````
+import React, {useMemo} from 'react';
+import * as THREE from 'three';
+import {B, BalloonBody, Glow, Panel, rand, Rod, Scissors, V3} from './kit';
+import {Bricks, Cloud, Flowers, Motes, Poster, Rug, Shelf} from './props';
+import {Hydrant, Lamp, Plant, PostBox, StreetLamp, Tyres, WallPaper, WoodFloor, Curtains, Pendant, Cans} from './props2';
+
+const SkyDome: React.FC<{top: string; bottom: string}> = ({top, bottom}) => {
+  const mat = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        depthWrite: false,
+        uniforms: {a: {value: new THREE.Color(bottom)}, b: {value: new THREE.Color(top)}},
+        vertexShader: 'varying vec3 v; void main(){v=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}',
+        fragmentShader:
+          'uniform vec3 a; uniform vec3 b; varying vec3 v; void main(){float h=clamp(normalize(v).y*1.8,0.,1.); gl_FragColor=vec4(mix(a,b,h),1.); \n#include <colorspace_fragment>\n}',
+      }),
+    [top, bottom],
+  );
+  return (
+    <mesh material={mat}>
+      <sphereGeometry args={[180, 32, 16]} />
+    </mesh>
+  );
+};
+
+const Sun: React.FC<{p: V3; color: string; i: number; size?: number}> = ({p, color, i, size = 22}) => (
+  <directionalLight
+    position={p} color={color} intensity={i} castShadow shadow-mapSize={[2048, 2048]}
+    shadow-camera-left={-size} shadow-camera-right={size} shadow-camera-top={size} shadow-camera-bottom={-size}
+    shadow-camera-far={110} shadow-bias={-0.0004} shadow-normalBias={0.035}
+  />
+);
+
+const Window: React.FC<{p: V3; w?: number; h?: number; sky: string; glow?: number; rot?: V3; frameColor?: string}> = ({p, w = 2, h = 2.2, sky, glow = 0.8, rot, frameColor = '#fff7ea'}) => (
+  <group position={p} rotation={rot}>
+    <B s={[w + 0.3, h + 0.3, 0.14]} c={frameColor} noShadow />
+    <B s={[w, h, 0.18]} c={sky} glow={glow} noShadow />
+    <B s={[0.1, h, 0.22]} c={frameColor} noShadow />
+    <B s={[w, 0.1, 0.22]} c={frameColor} noShadow />
+    <B s={[w + 0.55, 0.18, 0.4]} c={frameColor} p={[0, -h / 2 - 0.2, 0.08]} noShadow />
+  </group>
+);
+
+const House: React.FC<{p: V3; c: string; roof: string; yaw: number}> = ({p, c, roof, yaw}) => (
+  <group position={p} rotation={[0, yaw, 0]}>
+    <B s={[8, 7, 6]} c={c} p={[0, 3.5, 0]} />
+    <B s={[8.4, 0.35, 6.4]} c="#fbf3e4" p={[0, 7.1, 0]} />
+    <mesh position={[0, 8.9, 0]} rotation={[0, Math.PI / 4, 0]} scale={[1.25, 1, 0.95]} castShadow>
+      <coneGeometry args={[4.9, 3.4, 4]} />
+      <meshStandardMaterial color={roof} roughness={0.7} />
+    </mesh>
+    <B s={[1.7, 3, 0.25]} c="#7a4a2e" p={[0, 1.5, 3.05]} />
+    <B s={[2.6, 0.3, 1]} c="#d9d2c4" p={[0, 0.15, 3.5]} />
+    {[[-2.5, 2.2], [2.5, 2.2], [-2.4, 5.3], [0, 5.3], [2.4, 5.3]].map(([x, y]) => (
+      <Window key={x + '_' + y} p={[x, y, 3.02]} w={1.25} h={1.45} sky="#8fc7ee" glow={0.18} />
+    ))}
+  </group>
+);
+
+const Tree: React.FC<{p: V3; k?: number}> = ({p, k = 1}) => (
+  <group position={p} scale={k}>
+    <mesh position={[0, 1.4, 0]} castShadow>
+      <cylinderGeometry args={[0.32, 0.45, 2.8, 10]} />
+      <meshStandardMaterial color="#7b4f32" />
+    </mesh>
+    {[[0, 4, 0, 1.9], [1.2, 3.4, 0.3, 1.2], [-1.2, 3.5, -0.2, 1.3], [0.2, 5.2, 0, 1.2]].map((b, i) => (
+      <mesh key={i} position={[b[0], b[1], b[2]]} castShadow>
+        <icosahedronGeometry args={[b[3], 2]} />
+        <meshStandardMaterial color={i % 2 ? '#4f9d3a' : '#62b043'} roughness={0.9} />
+      </mesh>
+    ))}
+  </group>
+);
+
+const Car: React.FC<{p: V3; c: string}> = ({p, c}) => (
+  <group position={p}>
+    <B s={[2.6, 1, 4.8]} c={c} p={[0, 0.95, 0]} r={0.35} rough={0.3} />
+    <B s={[2.35, 1, 2.5]} c={c} p={[0, 1.8, -0.2]} r={0.4} rough={0.3} />
+    <B s={[2.4, 0.65, 2.2]} c="#263748" p={[0, 1.85, -0.2]} r={0.2} rough={0.15} />
+    {[-1.25, 1.25].map((x) => [-1.55, 1.55].map((z) => (
+      <mesh key={`${x}${z}`} position={[x, 0.55, z]} rotation={[0, 0, Math.PI / 2]} castShadow>
+        <cylinderGeometry args={[0.55, 0.55, 0.45, 18]} />
+        <meshStandardMaterial color="#1c1c22" />
+      </mesh>
+    )))}
+  </group>
+);
+
+export const Street: React.FC<{frame: number}> = ({frame}) => (
+  <>
+    <SkyDome top="#3f7fd8" bottom="#ffd9a6" />
+    <fog attach="fog" args={['#f0cfae', 40, 150]} />
+    <hemisphereLight args={['#bcd8ff', '#7a6a42', 1.05]} />
+    <Sun p={[-24, 22, 14]} color="#ffdba6" i={3} size={30} />
+    <B s={[200, 1, 200]} c="#69a83f" p={[0, -0.55, -50]} noShadow />
+    <B s={[9, 0.1, 140]} c="#45495a" p={[0, 0, -45]} noShadow />
+    {Array.from({length: 28}, (_, i) => <B key={i} s={[0.25, 0.04, 2.2]} c="#ffe9a8" p={[0, 0.07, 18 - i * 5]} noShadow />)}
+    {[-7, 7].map((x) => <B key={x} s={[5, 0.3, 140]} c="#cbbfae" p={[x, 0.02, -45]} noShadow />)}
+    {Array.from({length: 18}, (_, i) => {
+      const side = i % 2 ? 1 : -1;
+      const z = 6 - Math.floor(i / 2) * 11;
+      const cols = ['#e9b44c', '#d96c5f', '#7fa8c9', '#f1e3c6', '#9c7fb8', '#85b48a'];
+      return (
+        <group key={i}>
+          <House p={[side * 15.5, 0, z]} c={cols[(i * 5) % 6]} roof={['#8e3b32', '#3e4a66', '#6b4a3a'][i % 3]} yaw={-side * Math.PI / 2} />
+          <Tree p={[side * 10.6, 0, z - 5.5]} k={0.85 + rand(i) * 0.3} />
+          <B s={[0.15, 0.9, 7]} c="#fdf6e8" p={[side * 9.7, 0.55, z]} />
+        </group>
+      );
+    })}
+    {Array.from({length: 9}, (_, i) => <Cloud key={i} p={[(i % 2 ? 1 : -1) * (22 + rand(i + 3) * 40) + frame * 0.006, 22 + rand(i) * 26, -50 - rand(i + 8) * 80]} k={1 + rand(i + 2)} />)}
+    {Array.from({length: 16}, (_, i) => <Flowers key={i} p={[(i % 2 ? 1 : -1) * 10.2, 0.1, 12 - Math.floor(i / 2) * 9]} seed={i} />)}
+    {Array.from({length: 10}, (_, i) => <StreetLamp key={i} p={[(i % 2 ? 1 : -1) * 5.1, 0, 8 - i * 8]} side={i % 2 ? 1 : -1} />)}
+    <Hydrant p={[5.6, 0.15, -1]} />
+    <PostBox p={[-8.6, 0.15, -3]} />
+    <Hydrant p={[-5.7, 0.15, -18]} />
+    <Car p={[2.4, 0, -13]} c="#4aa36b" />
+    <Car p={[-2.4, 0, -8]} c="#7d5fc4" />
+    <Car p={[-2.4, 0, -22]} c="#d94a42" />
+    <Car p={[2.4, 0, -40]} c="#3f7ecb" />
+    <Car p={[-2.4, 0, -58 + ((frame * 0.12) % 20)]} c="#efb62f" />
+  </>
+);
+
+const Room: React.FC<{w: number; d: number; h: number; wall: string; floor: string; planks?: string; ceil?: string}> = ({w, d, h, wall, floor, planks, ceil}) => (
+  <group>
+    <B s={[w, 0.4, d]} c={floor} p={[0, -0.2, 0]} noShadow />
+    {planks ? Array.from({length: Math.floor(w / 1.2)}, (_, i) => <B key={i} s={[0.05, 0.02, d]} c={planks} p={[-w / 2 + 1.2 * (i + 1), 0.015, 0]} noShadow />) : null}
+    <B s={[w, h, 0.4]} c={wall} p={[0, h / 2, -d / 2 - 0.2]} noShadow />
+    <B s={[0.4, h, d]} c={wall} p={[-w / 2 - 0.2, h / 2, 0]} noShadow />
+    <B s={[0.4, h, d]} c={wall} p={[w / 2 + 0.2, h / 2, 0]} noShadow />
+    <B s={[w, 0.4, 0.12]} c="#f6efe2" p={[0, 0.2, -d / 2 + 0.04]} noShadow />
+    {planks ? <WoodFloor w={w} d={d} base={floor} line={planks} /> : null}
+    {planks ? <WallPaper w={w} d={d} h={h} base={wall} /> : null}
+    {ceil ? <B s={[w, 0.4, d]} c={ceil} p={[0, h + 0.2, 0]} noShadow /> : null}
+  </group>
+);
+
+const Desk: React.FC<{p: V3}> = ({p}) => (
+  <group position={p}>
+    <B s={[2.4, 0.2, 1.4]} c="#c98f55" p={[0, 1.45, 0]} />
+    {[-1, 1].map((x) => <B key={x} s={[0.16, 1.4, 1.1]} c="#5c6475" p={[x, 0.7, 0]} />)}
+  </group>
+);
+
+export const School: React.FC = () => (
+  <>
+    <color attach="background" args={['#cfe3d5']} />
+    <hemisphereLight args={['#fff7e8', '#8a7a66', 1.15]} />
+    <Sun p={[-12, 18, 12]} color="#ffe6bd" i={2} />
+    <Room w={20} d={20} h={11} wall="#bfdccd" floor="#c99a66" planks="#a87a4a" />
+    <B s={[11.4, 5, 0.2]} c="#8a5a35" p={[0, 5.2, -9.9]} />
+    <Panel id="board" w={11} h={4.6} p={[0, 5.2, -9.75]} draw={(c) => {
+      c.fillStyle = '#23513f'; c.fillRect(0, 0, 512, 214);
+      c.fillStyle = '#f3f7ee'; c.textAlign = 'center';
+      c.font = 'bold 54px "Comic Sans MS", sans-serif'; c.fillText('HONESTY', 256, 88);
+      c.font = '30px "Comic Sans MS", sans-serif'; c.fillText('who has no balloon?', 256, 150);
+    }} />
+    <Window p={[-9.9, 5, 0]} rot={[0, Math.PI / 2, 0]} w={5} h={4} sky="#bfe4ff" />
+    <Poster p={[7.6, 5.4, -9.9]} text="BE KIND" color="#ff7a59" />
+    <Poster p={[-7.8, 5.9, -9.9]} text="ABC" color="#4a90e2" />
+    <Shelf p={[8.2, 2.6, -9.5]} seed={4} />
+    <Shelf p={[-8.2, 2.6, -9.5]} seed={17} />
+    <Plant p={[8.4, 0, -6]} k={1.3} />
+    <Pendant p={[0, 9.4, -3]} />
+    {[-4.5, 4.5].map((x) => [-1.5, 3].map((z) => <Desk key={`${x}${z}`} p={[x, 0, z]} />))}
+  </>
+);
+
+export const Kitchen: React.FC<{frame: number}> = ({frame}) => (
+  <>
+    <color attach="background" args={['#f3d7a4']} />
+    <hemisphereLight args={['#fff1d6', '#8a6a52', 0.95]} />
+    <Sun p={[-10, 15, 9]} color="#ffd9a0" i={2.4} />
+    <Room w={18} d={16} h={11} wall="#f2cf8e" floor="#a9714a" planks="#8c5a39" />
+    <Window p={[-3.6, 5.6, -7.95]} w={3.6} h={3} sky="#ffe8b0" glow={0.9} />
+    <Glow p={[-3.6, 5.6, -7.4]} size={9} color="#ffd98a" o={0.45} />
+    <B s={[2.6, 6.2, 2]} c="#e8eef2" p={[6, 3.1, -6.9]} r={0.25} rough={0.3} />
+    <B s={[0.12, 1.6, 0.14]} c="#9aa7b0" p={[4.95, 4, -5.85]} />
+    <Panel id="drawing" w={1.5} h={1.8} p={[6.2, 4.2, -5.86]} draw={(c) => {
+      c.fillStyle = '#fff'; c.fillRect(0, 0, 512, 614);
+      c.strokeStyle = '#e6492d'; c.lineWidth = 16; c.strokeRect(120, 270, 100, 160); c.beginPath(); c.arc(170, 210, 55, 0, 7); c.stroke();
+      c.strokeStyle = '#2f7dff'; c.strokeRect(300, 340, 70, 100); c.beginPath(); c.arc(335, 295, 40, 0, 7); c.stroke();
+      c.fillStyle = '#222'; c.font = 'bold 70px "Comic Sans MS"'; c.textAlign = 'center'; c.fillText('ME + DAD', 256, 540);
+    }} />
+    <B s={[7, 2.2, 1.8]} c="#5f8f86" p={[-3.6, 1.1, -7]} />
+    <B s={[7.3, 0.25, 2]} c="#efe7da" p={[-3.6, 2.3, -7]} />
+    <Shelf p={[1.4, 6.4, -7.6]} seed={11} />
+    <Shelf p={[1.4, 4.9, -7.6]} seed={23} />
+    <Curtains p={[-3.6, 5.6, -7.7]} w={3.6} h={3} color="#c9483b" />
+    <Pendant p={[0.2, 7.6, 0.4]} />
+    <Plant p={[-5.4, 2.4, -6.8]} k={0.8} />
+    <Plant p={[7.6, 0, -2]} k={1.5} />
+    <Rug p={[0, 0.03, 1]} w={10} d={7} color="#b5533f" />
+    {/* table */}
+    <B s={[7, 0.3, 3.6]} c="#c4844c" p={[0, 1.9, 0.6]} />
+    {[-3.1, 3.1].map((x) => [-0.8, 2].map((z) => <B key={`${x}${z}`} s={[0.35, 1.8, 0.35]} c="#9c6537" p={[x, 0.9, z]} />))}
+    <mesh position={[0, 2.1, 1]} receiveShadow>
+      <cylinderGeometry args={[1.05, 0.9, 0.12, 32]} />
+      <meshStandardMaterial color="#ffffff" roughness={0.3} />
+    </mesh>
+    {Array.from({length: 6}, (_, i) => (
+      <mesh key={i} position={[Math.sin(i * 2) * 0.06, 2.25 + i * 0.17, 1]} castShadow>
+        <cylinderGeometry args={[0.72, 0.72, 0.15, 28]} />
+        <meshStandardMaterial color={i === 5 ? '#e9a23b' : '#f4bd5c'} roughness={0.7} />
+      </mesh>
+    ))}
+    <B s={[0.34, 0.15, 0.34]} c="#ffef9a" p={[0, 3.28, 1]} />
+    {[0, 1, 2].map((i) => {
+      const k = (frame * 0.012 + i / 3) % 1;
+      return <Glow key={i} p={[Math.sin(k * 7 + i) * 0.25, 3.5 + k * 1.5, 1]} size={0.45 + k * 0.5} color="#ffffff" o={0.22 * Math.sin(Math.PI * k)} />;
+    })}
+    <mesh position={[2, 2.5, 1.3]} castShadow>
+      <cylinderGeometry args={[0.28, 0.24, 0.85, 20]} />
+      <meshStandardMaterial color="#ffb13d" roughness={0.2} />
+    </mesh>
+  </>
+);
+
+export const Hall: React.FC<{night?: boolean}> = ({night}) => (
+  <>
+    <color attach="background" args={['#2a2430']} />
+    <hemisphereLight args={night ? ['#5568a8', '#181420', 0.7] : ['#ffeed8', '#7a5a48', 0.95]} />
+    <Sun p={[8, 15, 12]} color={night ? '#7f95e0' : '#ffd9a8'} i={night ? 0.5 : 1.9} />
+    <Room w={14} d={14} h={11} wall={night ? '#59607c' : '#d9b98d'} floor="#8a5a3c" planks="#6f452c" />
+    {/* front door */}
+    <B s={[3.9, 7.1, 0.2]} c="#f4ead8" p={[-2.2, 3.55, -6.95]} />
+    <B s={[3.4, 6.7, 0.28]} c="#8c3f35" p={[-2.2, 3.35, -6.9]} />
+    {[2, 4.6].map((y) => <B key={y} s={[2.3, 1.8, 0.34]} c="#9d4a3e" p={[-2.2, y, -6.9]} />)}
+    <B s={[0.25, 0.25, 0.3]} c="#ffcf4d" p={[-0.95, 3.2, -6.65]} metal={0.7} rough={0.3} />
+    {/* side table with the scissors */}
+    <B s={[3.4, 0.25, 1.7]} c="#b87c4a" p={[2.4, 2.3, -6]} />
+    {[1, 3.8].map((x) => <B key={x} s={[0.22, 2.2, 0.22]} c="#8d5a33" p={[x, 1.1, -6]} />)}
+    <Scissors p={[1.7, 2.52, -6]} rot={[0, 0.7, 0]} k={0.95} />
+    <Scissors p={[3.1, 2.52, -5.9]} rot={[0, -0.5, 0]} k={0.8} open={0.15} />
+    <Panel id="photo" w={2.4} h={2} p={[2.5, 5.4, -6.98]} draw={(c) => {
+      c.fillStyle = '#7a4a2e'; c.fillRect(0, 0, 512, 427); c.fillStyle = '#bfe0f5'; c.fillRect(30, 30, 452, 367);
+      [[170, '#2f6f6a', 1], [345, '#ff5a36', 0.72]].forEach(([x, col, k]) => {
+        const s = k as number, px = x as number;
+        c.fillStyle = col as string; c.fillRect(px - 65 * s, 397 - 170 * s, 130 * s, 170 * s);
+        c.fillStyle = '#ffc94a'; c.fillRect(px - 50 * s, 397 - 280 * s, 100 * s, 100 * s);
+        c.fillStyle = '#241a15'; c.fillRect(px - 55 * s, 397 - 300 * s, 110 * s, 32 * s);
+        c.fillRect(px - 28 * s, 397 - 245 * s, 12 * s, 16 * s); c.fillRect(px + 16 * s, 397 - 245 * s, 12 * s, 16 * s);
+      });
+    }} />
+    {night ? (
+      <>
+        <pointLight position={[2.4, 5, -4]} color="#ffb35c" intensity={16} distance={14} />
+        <Glow p={[2.4, 3.6, -5.6]} size={3} color="#ffb35c" o={0.25} />
+      </>
+    ) : (
+      <Window p={[-6.95, 5.5, -1]} rot={[0, Math.PI / 2, 0]} w={3} h={3.2} sky="#ffe3ae" />
+    )}
+  </>
+);
+
+export const Bedroom: React.FC<{frame: number; lampOn?: boolean}> = ({frame}) => (
+  <>
+    <color attach="background" args={['#0d1030']} />
+    <hemisphereLight args={['#4c62c4', '#141022', 0.85]} />
+    <Sun p={[-12, 14, 4]} color="#8aa2ff" i={1.15} />
+    <Room w={16} d={14} h={11} wall="#424e8c" floor="#3c2d40" planks="#2c2132" />
+    <Window p={[-4, 6, -6.95]} w={3.2} h={3.4} sky="#233a86" glow={0.7} />
+    <mesh position={[-3.4, 6.8, -6.75]}>
+      <circleGeometry args={[0.48, 28]} />
+      <meshBasicMaterial color="#eef3ff" toneMapped={false} />
+    </mesh>
+    <Glow p={[-3.4, 6.8, -6.6]} size={4} color="#8fb0ff" o={0.45} />
+    {/* bed */}
+    <B s={[4.2, 0.9, 6.4]} c="#6a4631" p={[1.2, 0.55, -2.6]} />
+    <B s={[4, 0.55, 6.1]} c="#e7e9f6" p={[1.2, 1.25, -2.6]} r={0.2} />
+    <B s={[4.2, 2.8, 0.35]} c="#6a4631" p={[1.2, 1.4, -5.9]} />
+    <B s={[2.6, 0.5, 1.2]} c="#ffffff" p={[1.2, 1.75, -4.9]} r={0.24} />
+    <B s={[4.15, 0.35, 3.4]} c="#3f78c9" p={[1.2, 1.62, -1.3]} r={0.15} />
+    <Rug p={[-1.5, 0.03, 1.5]} w={7} d={5} color="#6c4a9c" />
+    <Poster p={[4.7, 6.4, -6.9]} text="SPACE" color="#2d2f6b" />
+    <Shelf p={[-7.4, 3.2, -6.5]} seed={2} />
+    <Curtains p={[-4, 6, -6.7]} w={3.2} h={3.4} color="#7b4fa8" />
+    <Lamp p={[5.9, 2, -4.4]} />
+    <Motes frame={frame} p={[-2, 4, -2]} s={[8, 6, 8]} color="#9fb6ff" n={40} />
+    {/* nightstand + clock */}
+    <B s={[2.2, 2, 1.8]} c="#7d5439" p={[5, 1, -5.2]} />
+    <B s={[1.7, 0.95, 0.6]} c="#1a1a22" p={[5, 2.5, -4.9]} r={0.18} />
+    <Panel id="clock" unlit w={1.5} h={0.75} p={[5, 2.5, -4.585]} draw={(c) => {
+      c.fillStyle = '#160205'; c.fillRect(0, 0, 512, 256); c.fillStyle = '#ff3b3b';
+      c.font = 'bold 170px Consolas, monospace'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText('3:00', 256, 138);
+    }} />
+    <Glow p={[5, 2.5, -4.4]} size={2.6} color="#ff3030" o={0.28 + 0.05 * Math.sin(frame * 0.2)} />
+  </>
+);
+
+export const Stairs: React.FC = () => (
+  <>
+    <color attach="background" args={['#090a1a']} />
+    <hemisphereLight args={['#7389dc', '#2a2238', 1.5]} />
+    <pointLight position={[1, 9, 3]} color="#9db0ff" intensity={70} distance={26} />
+    <Sun p={[-10, 18, 8]} color="#7389d8" i={0.7} />
+    <B s={[40, 0.4, 40]} c="#33263a" p={[0, -0.2, 0]} noShadow />
+    <B s={[0.5, 16, 30]} c="#37406c" p={[-3.8, 7, -6]} noShadow />
+    <B s={[30, 16, 0.5]} c="#2b335a" p={[0, 7, -17]} noShadow />
+    {Array.from({length: 12}, (_, i) => (
+      <group key={i}>
+        <B s={[5.4, (i + 1) * 0.5, 1.05]} c="#6d4a3a" p={[0, (i + 1) * 0.25, -i * 1.05]} />
+        <B s={[5.5, 0.12, 1.12]} c="#9a6c50" p={[0, (i + 1) * 0.5 + 0.04, -i * 1.05]} />
+        <B s={[0.16, 2.2, 0.16]} c="#d8d3e6" p={[2.55, (i + 1) * 0.5 + 1.1, -i * 1.05]} />
+      </group>
+    ))}
+    <Rod a={[2.55, 2.75, 0.3]} b={[2.55, 8.3, -11.8]} c="#8a5c40" w={0.14} />
+    <Panel id="photo2" w={2} h={1.6} p={[-3.5, 7.5, -5]} rot={[0, Math.PI / 2, 0]} draw={(c) => { c.fillStyle = '#caa46a'; c.fillRect(0, 0, 512, 410); c.fillStyle = '#34416b'; c.fillRect(28, 28, 456, 354); }} />
+  </>
+);
+
+/** Flashlight cone + real light. */
+export const Torch: React.FC<{from: V3; to: V3}> = ({from, to}) => {
+  const target = useMemo(() => new THREE.Object3D(), []);
+  target.position.set(...to);
+  const d = new THREE.Vector3(...to).sub(new THREE.Vector3(...from));
+  const len = d.length();
+  const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), d.clone().normalize());
+  const mid = new THREE.Vector3(...from).addScaledVector(d, 0.5);
+  return (
+    <>
+      <primitive object={target} />
+      <spotLight position={from} target={target} color="#fff2c4" intensity={170} distance={40} angle={0.36} penumbra={0.55} />
+      <mesh position={mid} quaternion={q}>
+        <coneGeometry args={[len * 0.24, len, 28, 1, true]} />
+        <meshBasicMaterial color="#fff2c4" transparent opacity={0.075} blending={THREE.AdditiveBlending} depthWrite={false} side={THREE.DoubleSide} />
+      </mesh>
+      <Glow p={from} size={0.8} color="#fff2c4" o={0.55} />
+    </>
+  );
+};
+
+/** Hallway side of the garage door. open: 0 = closed, 1 = wide open. */
+export const GarageDoor: React.FC<{frame: number; open: number; bulge: number}> = ({frame, open, bulge}) => (
+  <>
+    <color attach="background" args={['#070812']} />
+    <hemisphereLight args={['#6d82d0', '#241c30', 1.35]} />
+    <pointLight position={[-4, 6, 3]} color="#8fa4ff" intensity={45} distance={18} />
+    <Sun p={[9, 14, 14]} color="#7489d6" i={0.55} />
+    <B s={[30, 0.4, 30]} c="#3a2a36" p={[0, -0.2, 0]} noShadow />
+    <B s={[8, 14, 0.5]} c="#3c456f" p={[-6, 7, -3]} />
+    <B s={[8, 14, 0.5]} c="#3c456f" p={[6, 7, -3]} />
+    <B s={[4, 6.5, 0.5]} c="#3c456f" p={[0, 10.25, -3]} />
+    {/* warm light behind the door */}
+    <mesh position={[0, 4, -6.5]}>
+      <planeGeometry args={[12, 12]} />
+      <meshBasicMaterial color="#c9862f" />
+    </mesh>
+    <pointLight position={[1.4, 3, -4.9]} color="#ffb454" intensity={22} distance={12} />
+    <pointLight position={[2.6, 3.5, -0.8]} color="#ffb454" intensity={7} distance={10} />
+    {Array.from({length: Math.round(bulge * 12)}, (_, i) => (
+      <BalloonBody key={i} p={[1.75 - rand(i) * Math.max(0.45, open * 3.4), 0.9 + rand(i + 4) * 5.6, -3.75 - rand(i + 8) * 0.5 + Math.sin(frame * 0.05 + i) * 0.1]} c="#15151c" k={0.75} />
+    ))}
+    {/* light leaking under the door */}
+    <B s={[3.8, 0.09, 0.1]} c="#ffc46a" p={[0, 0.07, -2.8]} glow={2.2} noShadow />
+    <Glow p={[0, 0.15, -2.5]} size={4.2} color="#ffae4d" o={0.4} />
+    <pointLight position={[0, 0.4, -2.2]} color="#ffae4d" intensity={9} distance={7} />
+    {/* the door, hinged on the left */}
+    <group position={[-2 - open * 3.9, 0, -3.05]}>
+      <B s={[4, 7, 0.28]} c="#7d6a58" p={[2, 3.5, 0]} />
+      {[1.9, 4.9].map((y) => <B key={y} s={[2.8, 2.2, 0.36]} c="#8d7965" p={[2, y, 0]} />)}
+      <B s={[0.28, 0.28, 0.5]} c="#d9b24a" p={[3.5, 3.3, 0.1]} metal={0.7} rough={0.3} />
+    </group>
+    {[-2.2, 2.2].map((x) => <B key={x} s={[0.35, 7.2, 0.7]} c="#cfc6b4" p={[x, 3.6, -2.9]} />)}
+    <B s={[4.8, 0.35, 0.7]} c="#cfc6b4" p={[0, 7.2, -2.9]} />
+  </>
+);
+
+export const Garage: React.FC<{frame: number}> = ({frame}) => {
+  const sway = Math.sin(frame * 0.025) * 0.25;
+  return (
+    <>
+      <color attach="background" args={['#0a0910']} />
+      <hemisphereLight args={['#8d95e0', '#42302c', 1.15]} />
+      <pointLight position={[-7, 7.5, 4]} color="#5f7bff" intensity={85} distance={22} />
+      <pointLight position={[7, 8, -1]} color="#b46bff" intensity={70} distance={20} />
+      <Sun p={[10, 16, 14]} color="#8e9ce0" i={0.75} />
+      <Room w={20} d={18} h={12.5} wall="#52506a" floor="#4b4650" ceil="#26232f" />
+      <Bricks p={[0, 6.2, -8.97]} w={20} h={12.4} />
+      <Bricks p={[-9.97, 6.2, 0]} w={18} h={12.4} rot={[0, Math.PI / 2, 0]} />
+      <Bricks p={[9.97, 6.2, 0]} w={18} h={12.4} rot={[0, -Math.PI / 2, 0]} />
+      <Shelf p={[3.2, 4.4, -8.6]} seed={7} />
+      <Shelf p={[3.2, 6.1, -8.6]} seed={19} />
+      <Tyres p={[8.2, 0, -2.5]} />
+      <Cans p={[-5.5, 2.8, -7.8]} />
+      <Cans p={[-8.6, 0, -3]} />
+      <Motes frame={frame} p={[0, 4.5, 1]} s={[10, 7, 9]} color="#ffd49a" n={70} />
+      <pointLight position={[sway, 6.9, 2.2]} color="#ffb765" intensity={42} distance={19} decay={1.6} />
+      <mesh position={[sway, 7.2, 1.6]}>
+        <sphereGeometry args={[0.22, 14, 10]} />
+        <meshBasicMaterial color="#fff2cf" toneMapped={false} />
+      </mesh>
+      <Glow p={[sway, 7.2, 1.7]} size={3.6} color="#ffb765" o={0.65} />
+      <Rod a={[0, 12.4, 1.6]} b={[sway, 7.35, 1.6]} c="#777" />
+      {/* workbench and shelves */}
+      <B s={[6, 0.35, 2]} c="#8a603e" p={[-5.5, 2.6, -7.8]} />
+      {[-8.2, -2.8].map((x) => <B key={x} s={[0.35, 2.5, 1.8]} c="#684629" p={[x, 1.25, -7.8]} />)}
+      {[0, 1, 2, 3].map((i) => <Scissors key={i} p={[-7.4 + i * 1.3, 2.85, -7.7]} rot={[0, i, 0]} k={0.8} />)}
+      {Array.from({length: 8}, (_, i) => (
+        <B key={i} s={[1.3, 1 + rand(i) * 0.5, 1.2]} c={['#8d7450', '#a2875c', '#6f5c40'][i % 3]} p={[6.2 + (i % 3) * 1.4, 0.6 + Math.floor(i / 3) * 1.35, -7.6]} />
+      ))}
+      {/* cut strings on the floor */}
+      {Array.from({length: 70}, (_, i) => (
+        <B key={i} s={[0.05, 0.03, 0.6 + rand(i) * 0.8]} c="#c9c9d6" p={[(rand(i + 1) - 0.5) * 8, 0.03, (rand(i + 2) - 0.3) * 6]} rot={[0, rand(i + 3) * 3.14, 0]} noShadow />
+      ))}
+    </>
+  );
+};
+````
+
+## FILE: src/balloons/shots.tsx
+
+````
+import React from 'react';
+import {Char} from './Char';
+import {BED_CUTS, Cutter, GARAGE_CUTS, MacroSnip, MACRO_CUTS} from './cut';
+import {B, BalloonBody, BalloonCloud, Glow, V3} from './kit';
+import {Bedroom, Garage, GarageDoor, Hall, Kitchen, School, Stairs, Street, Torch} from './sets';
+import {at, FPS} from './timing';
+
+/** f: global frame, t: 0..1 through the shot, now: seconds */
+export type Ctx = {f: number; t: number; now: number};
+type Key = [V3, V3]; // camera position, look-at
+export type Shot = {
+  start: number; from: Key; to: Key; fov?: number; focus?: number; fade?: 'black' | 'white'; view: (c: Ctx) => React.ReactNode;
+  /** end fov, for zooms and dolly-zooms */
+  fovTo?: number;
+  /** degrees the camera swings around the look-at point, [start, end] */
+  orbit?: [number, number];
+  /** dutch angle in radians, [start, end] */
+  roll?: [number, number];
+  /** 'out' = fast start, long settle (reveals) */
+  ease?: 'out';
+};
+
+const clamp = (x: number) => Math.max(0, Math.min(1, x));
+const lerp = (a: number, b: number, k: number) => a + (b - a) * k;
+/** 0 before time s, springs to 1 with a small overshoot. */
+const pop = (now: number, s: number) => {
+  const x = (now - s) * 3;
+  return x <= 0 ? 0 : 1 - Math.exp(-3.2 * x) * Math.cos(5.5 * x);
+};
+const ramp = (now: number, a: number, b: number) => {
+  const x = clamp((now - a) / (b - a));
+  return x * x * (3 - 2 * x);
+};
+
+// ---------- town ----------
+const Walkers: React.FC<{c: Ctx; born?: number}> = ({c, born = -10}) => {
+  const z = (base: number, v: number) => base + (c.now * v) % 14;
+  return (
+    <>
+      <Char who="npcA" p={[-6.6, 0.15, z(-16, 1.3)]} walk frame={c.f} balloons={[{c: 'white', hand: 'r', k: pop(c.now, born)}]} />
+      <Char who="npcB" p={[6.6, 0.15, 2 - ((c.now * 1.1) % 14)]} yaw={Math.PI} walk frame={c.f + 9} balloons={[{c: 'blue', k: pop(c.now, born + 0.25)}]} />
+      <Char who="npcC" p={[-7.6, 0.15, z(-28, 1.6)]} walk frame={c.f + 4} balloons={[{c: 'white', k: pop(c.now, born + 0.5)}, {c: 'white', hand: 'r', k: pop(c.now, born + 0.65)}]} />
+      <Char who="teacher" p={[7.4, 0.15, -20]} yaw={-0.5} frame={c.f} balloons={[{c: 'blue', k: pop(c.now, born + 0.4)}]} />
+      <Char who="mom" p={[-7, 0.15, -34]} yaw={0.7} frame={c.f} balloons={[{c: 'white', k: pop(c.now, born + 0.55)}]} />
+    </>
+  );
+};
+const town = (extra: (c: Ctx) => React.ReactNode) => (c: Ctx) => (
+  <>
+    <Street frame={c.f} />
+    {extra(c)}
+  </>
+);
+
+// the girl-next-door lie demo on the sidewalk
+const liar = (c: Ctx, color: 'white' | 'blue', born: number, face: 'talk' | 'shock' | 'neutral' = 'neutral') => (
+  <Char who="npcB" p={[6.4, 0.15, -4]} yaw={-0.55} frame={c.f} face={c.now < born ? 'talk' : face} r={[-0.5 * ramp(c.now, born, born + 0.35), 0.05 + 0.45 * ramp(c.now, born, born + 0.35)]}
+    balloons={[{c: color, hand: 'r', k: pop(c.now, born), len: 2.6}]} />
+);
+
+// ---------- dad in the garage ----------
+const garageDad = (c: Ctx, o: {face?: 'tired' | 'sad' | 'talk' | 'shock' | 'happy'; up?: boolean; newBalloon?: number; look?: number; cut?: boolean}) => (
+  <>
+    <B s={[1.7, 0.75, 1.5]} c="#7a5636" p={[0, 0.4, 0]} />
+    {o.cut === false || o.newBalloon !== undefined ? (
+      <Char who="dad" p={[0, 0, 0.15]} sit marks frame={c.f} yaw={o.look ?? 0} face={o.face ?? 'tired'}
+        head={[o.up ? -0.05 : 0.28, 0, 0]} l={o.newBalloon !== undefined ? [-1.5, 0.28] : [-1.15, -0.22]} r={[-1.05, -0.2]}
+        balloons={o.newBalloon !== undefined ? [{c: 'black', hand: 'l', len: 2.1, k: o.newBalloon, dz: 0.3}] : []} />
+    ) : (
+      <Cutter who="dad" p={[0, 0, 0.15]} sit marks frame={c.f} now={c.now} cuts={GARAGE_CUTS} yaw={o.look ?? 0} face={o.face ?? 'tired'} />
+    )}
+  </>
+);
+const garage = (extra: (c: Ctx) => React.ReactNode, count = 330) => (c: Ctx) => (
+  <>
+    <Garage frame={c.f} />
+    <BalloonCloud frame={c.f} count={count} w={18.5} d={16} y={11.8} />
+    {extra(c)}
+  </>
+);
+const me = (c: Ctx, p: V3, o: Partial<React.ComponentProps<typeof Char>> = {}) => <Char who="me" p={p} frame={c.f} {...o} />;
+
+export const SHOTS: Shot[] = [
+  // ===== 1. hook =====
+  {start: 0, orbit: [-7, 4], from: [[1, 17, 24], [0, 3, -16]], to: [[0.5, 12, 13], [0, 3, -18]], fade: 'black', view: town((c) => <Walkers c={c} />)},
+  {start: at(1), from: [[-0.5, 4.4, 6.5], [5.9, 3.7, -4]], to: [[1, 4.1, 4.5], [6, 3.8, -4]], fov: 50, view: town((c) => liar(c, 'white', at(2)))},
+  {start: at(3), from: [[0.8, 3.3, 2.6], [5.8, 2.5, -4]], to: [[1.8, 3, 1.4], [5.7, 2.2, -4]], fov: 46, view: town((c) => liar(c, 'white', 0, 'shock'))},
+  {start: at(4), from: [[0.5, 4.8, 3], [-6.2, 4.2, -9]], to: [[-0.8, 5, 1.2], [-6.3, 4.8, -9]], fov: 48, view: town((c) => <Char who="npcA" p={[-6.5, 0.15, -9]} yaw={0.7} frame={c.f} face="smile" balloons={[{c: 'white', hand: 'r', k: pop(c.now, at(4, 0.9))}]} />)},
+  {start: at(5), from: [[0.5, 3.8, -6.5], [6.1, 4.1, -15]], to: [[1.6, 3.6, -8], [6.1, 4.5, -15]], fov: 50, view: town((c) => <Char who="teacher" p={[6.6, 0.15, -15]} yaw={-0.7} frame={c.f} face="neutral" l={c.now > at(5, 0.8) ? [-0.3, 0.35] : undefined} balloons={[{c: 'blue', k: pop(c.now, at(5, 0.8))}]} />)},
+  {start: at(6), from: [[1.9, 4.4, 7.6], [-1.15, 3, 0.7]], to: [[0.6, 3.9, 5.4], [-1.25, 2.85, 0.9]], fov: 46, orbit: [10, -12], view: (c) => (
+    <>
+      <Bedroom frame={c.f} />
+      <pointLight position={[1.5, 5, 2.5]} color="#ffc47a" intensity={26} distance={13} />
+      <Cutter who="npcA" p={[-1, 0, 0.4]} yaw={0.2} frame={c.f} now={c.now} cuts={BED_CUTS} color="white" face="tired" />
+    </>
+  )},
+  {start: at(8), from: [[0, 3, 8], [0, 7, -22]], to: [[0, 2, 4], [0, 15, -30]], fov: 58, view: town((c) => (
+    <>
+      <Walkers c={c} />
+      <BalloonBody p={[0, 17 - ramp(c.now, at(8), at(9)) * 2, -40]} c="#15151c" k={0.5 + ramp(c.now, at(8, 0.4), at(9)) * 11} />
+    </>
+  ))},
+
+  // ===== 2. normal life =====
+  {start: at(9), from: [[0.6, 3.6, 8.4], [0, 2.4, 0]], to: [[0.2, 3.1, 6.2], [0, 2.5, 0]], fade: 'white', view: town((c) => me(c, [0, 0.1, 0], {face: 'happy', r: [-0.2, 2.5 + Math.sin(c.f * 0.35) * 0.25]}))},
+  {start: at(10), from: [[-3, 4.6, 11], [0.2, 4, -2]], to: [[-1.6, 4.4, 10], [0.2, 4.2, -2]], fov: 50, view: (c) => (
+    <>
+      <Kitchen frame={c.f} />
+      <Char who="mom" p={[1, 0, -2.2]} frame={c.f} face={c.now > at(11) ? 'happy' : 'smile'} r={[-1.2, 0.15]} balloons={[0, 1, 2].map((i) => ({c: 'white' as const, k: pop(c.now, at(10, 0.9 + i * 0.22)), len: 3.1 + i * 0.4, dx: -1 + i * 0.9}))} />
+      {me(c, [-2.6, 0, 3.4], {yaw: 2.6, face: 'smile', r: [-1.4, 0.2]})}
+    </>
+  )},
+  {start: at(12), from: [[2.5, 4.2, 9], [0, 3.6, -4]], to: [[1.5, 4.6, 6.5], [-0.2, 4, -4]], fov: 50, view: (c) => (
+    <>
+      <School />
+      <Char who="teacher" p={[-0.8, 0, -4.6]} yaw={0.15} frame={c.f} face={c.now > at(12, 1.2) ? 'neutral' : 'smile'} head={[0, -0.55 * ramp(c.now, at(12, 1.1), at(12, 1.6)), 0]} balloons={[{c: 'blue', len: 3}]} />
+      <Char who="npcC" p={[-4.5, 0, 0]} yaw={2.7} sit frame={c.f} />
+      {me(c, [4.4, 0, 0.2], {yaw: -2.6, sit: true})}
+    </>
+  )},
+  {start: at(13), orbit: [-12, 8], from: [[0, 3.6, 12], [0, 4.4, 0]], to: [[0, 3.8, 9.5], [0, 4.8, 0]], view: town((c) => (
+    <>
+      <Char who="dad" p={[0.4, 0.1, 0]} frame={c.f} face="smile" l={[0, 0.06]} />
+      {me(c, [-2.5, 0.1, 0.8], {yaw: 0.5, face: 'happy', r: [-0.3, 2.2], head: [-0.2, 0.35, 0]})}
+    </>
+  ))},
+  {start: at(14), from: [[2, 4.8, 6.6], [0.4, 3.5, 0]], to: [[2.2, 5.4, 6], [0.4, 3.9, 0]], fov: 42, view: town((c) => (
+    <>
+      <Char who="dad" p={[0.4, 0.1, 0]} yaw={0.25} frame={c.f} face="happy" />
+      <Glow p={[0.4, 5.6, -0.8]} size={7} color="#ffe29a" o={0.35 + ramp(c.now, at(15), at(15, 0.5)) * 0.2} />
+    </>
+  ))},
+  {start: at(16), orbit: [10, -8], from: [[-4, 4.6, 8], [0, 3, 0]], to: [[-2.6, 4, 7], [0, 3, 0]], view: (c) => (
+    <>
+      <School />
+      {me(c, [0.2, 0, 0], {yaw: -0.2, face: 'happy', l: [-0.4, 1.4 + Math.sin(c.f * 0.25) * 0.5], r: [-2.4, 0.5]})}
+      <Char who="npcC" p={[-3, 0, -2]} yaw={0.9} frame={c.f} face="neutral" />
+      <Char who="npcB" p={[3.1, 0, -2.2]} yaw={-0.9} frame={c.f} face="smile" balloons={[{c: 'white', hand: 'r'}]} />
+    </>
+  )},
+  {start: at(18), from: [[5.5, 6.5, 10], [0, 3, -0.5]], to: [[3, 5.2, 9], [0, 3.2, -0.5]], fov: 48, fade: 'white', view: (c) => (
+    <>
+      <Kitchen frame={c.f} />
+      <Char who="dad" p={[0, 0, -2]} frame={c.f} face="happy" r={[-1.2 + Math.sin(c.f * 0.2) * 0.15, -0.15]} l={[-1.2, -0.15]} />
+      {me(c, [-3.1, 0, 2.4], {sit: true, yaw: 2.2, face: 'happy', l: [-2.5, 0.5], r: [-2.5, 0.5]})}
+    </>
+  )},
+  {start: at(20), from: [[1.2, 3.9, 6], [0.6, 2.8, -2]], to: [[2.2, 3.4, 4.6], [1, 2.4, -2]], fov: 40, view: (c) => (
+    <>
+      <Kitchen frame={c.f} />
+      <Char who="dad" p={[0, 0, -2]} frame={c.f} face={c.now > at(21) ? 'tired' : 'smile'} r={[-0.7, 0.45]} l={c.now > at(21) ? [-1.1, -0.5] : [0, 0.05]} />
+      <Glow p={[-3.6, 5.6, -6]} size={6} color="#ffb347" o={c.now > at(21) ? 0.7 : 0} />
+    </>
+  )},
+  {start: at(22), from: [[0, 5.4, 6], [0.6, 2.8, -6]], to: [[2.3, 3.9, -2.2], [2.3, 2.4, -6]], fov: 46, view: (c) => (
+    <>
+      <Hall />
+      {me(c, [-3, 0, -2], {yaw: 2.5, face: 'neutral'})}
+    </>
+  )},
+  {start: at(23), roll: [0, 0.07], from: [[1, 4.6, 7], [0, 3.4, 0]], to: [[0.4, 4.3, 5.4], [0, 3.6, 0]], fov: 42, view: (c) => (
+    <>
+      <Kitchen frame={c.f} />
+      <Char who="dad" p={[0, 0, -1.6]} frame={c.f} face="tired" head={[0.12 + 0.18 * ramp(c.now, at(23, 0.6), at(23, 1.8)), 0, 0.06]} r={[-2.4, -0.75]} />
+    </>
+  )},
+  {start: at(24), from: [[-1.8, 4.5, 6.2], [0, 3.2, -0.6]], to: [[-1.4, 4.3, 5.4], [0, 3.3, -0.8]], fov: 44, view: (c) => (
+    <>
+      <Kitchen frame={c.f} />
+      <Char who="dad" p={[0.6, 0, -1.6]} yaw={-0.45} frame={c.f} face={c.now > at(27) ? 'happy' : c.f % 8 < 4 && c.now < at(26) ? 'talk' : 'tired'} r={[-1.35 * ramp(c.now, at(25), at(25, 0.4)), 0.06 - 0.41 * ramp(c.now, at(25), at(25, 0.4))]} />
+      {me(c, [-2.3, 0, 0.2], {yaw: 1.35, head: [-0.25, 0, 0]})}
+    </>
+  )},
+
+  // ===== 3. strange night =====
+  {start: at(28), roll: [-0.13, -0.04], from: [[-3, 6.5, 6], [1, 2, -3]], to: [[-1.6, 5.2, 4.2], [1.2, 2.2, -3]], fov: 48, fade: 'black', view: (c) => (
+    <>
+      <Bedroom frame={c.f} />
+      <pointLight position={[-2, 5, 2]} color="#aebcff" intensity={30} distance={14} />
+      <group position={[1.2, c.now < at(29, 0.5) ? 2.1 : 1, c.now < at(29, 0.5) ? -0.7 : -3]} rotation={[c.now < at(29, 0.5) ? -Math.PI / 2 : 0, 0, 0]}>
+        {me(c, [0, 0, 0], {sit: c.now >= at(29, 0.5), face: c.now < at(29, 0.5) ? 'happy' : 'shock'})}
+      </group>
+    </>
+  )},
+  ...[30, 31, 32].map((i, n): Shot => ({
+    start: at(i), from: [[[-1.6, 1.2, 0.6][n], [4.4, 3.4, 5][n], [5.4, 4.6, 3.8][n]], [0, 1.65, 0]], to: [[[-1.2, 0.9, 0.4][n], [4, 3.1, 4.5][n], [4.6, 4, 3.2][n]], [0, 1.6, 0]], fov: 42 - n * 3,
+    roll: ([[-0.14, -0.08], [0.16, 0.1], [-0.24, -0.16]] as [number, number][])[n],
+    view: (c) => (
+      <>
+        <color attach="background" args={['#05050c']} />
+        <hemisphereLight args={['#37457e', '#08070e', 0.4]} />
+        <pointLight position={[2, 4, 3]} color="#ffb765" intensity={34} distance={14} />
+        <MacroSnip now={c.now} t={MACRO_CUTS[n]} yaw={[1.75, -1.7, 2.2][n]} />
+      </>
+    ),
+  })),
+  {start: at(33), roll: [0.03, -0.02], from: [[0, 4, 15], [0, 3.5, -3]], to: [[0.3, 3.6, 10], [0.3, 3.2, -3]], view: (c) => <GarageDoor frame={c.f} open={0} bulge={0} />},
+  {start: at(34), from: [[2.4, 3.8, 1.5], [4.9, 2.6, -4.9]], to: [[4, 3, -1], [5, 2.5, -4.9]], fov: 40, view: (c) => <Bedroom frame={c.f} />},
+  {start: at(35), roll: [-0.08, 0.06], from: [[-1.5, 5, 13], [0, 5, -4]], to: [[0.8, 3.6, 11], [0, 3, -1]], view: (c) => {
+    const k = ramp(c.now, at(35, 0.3), at(36));
+    const p: V3 = [0, lerp(5, 1, k), lerp(-8.4, 0, k)];
+    return (
+      <>
+        <Stairs />
+        {me(c, p, {walk: true, face: 'scared', hold: 'torch', r: [-1.25, 0]})}
+        <Torch from={[p[0] + 0.9, p[1] + 2.1, p[2] + 1]} to={[Math.sin(c.now * 2) * 2, p[1] - 2, p[2] + 9]} />
+      </>
+    );
+  }},
+  {start: at(36), roll: [0.04, 0.09], from: [[3.4, 4.2, 9], [0, 2.8, -2]], to: [[1.8, 3.4, 6], [0.8, 2.8, -3]], view: (c) => (
+    <>
+      <GarageDoor frame={c.f} open={0.14} bulge={ramp(c.now, at(38), at(38, 1.2)) * 0.35} />
+      {me(c, [-1.4, 0, 2], {yaw: 2.75, face: 'scared', hold: 'torch', r: [-1.2, 0]})}
+      <Torch from={[-0.5, 1.7, 1.1]} to={[1, 3, -3]} />
+    </>
+  )},
+  {start: at(38), roll: [0.09, 0.15], from: [[1.6, 3.3, 4.4], [1.1, 3.2, -3]], to: [[1.4, 3.2, 2], [1.3, 3.3, -3.2]], fov: 44, view: (c) => <GarageDoor frame={c.f} open={0.17 + 0.05 * ramp(c.now, at(38), at(39))} bulge={0.4 + 0.6 * ramp(c.now, at(38, 0.4), at(39))} />},
+  {start: at(39), from: [[0, 3.8, 11], [0, 3.4, -3]], to: [[0, 3.6, 7.5], [0, 3.8, -3]], view: (c) => {
+    const k = ramp(c.now, at(39, 0.3), at(40));
+    return (
+      <>
+        <GarageDoor frame={c.f} open={0.2 + 0.8 * k} bulge={1} />
+        {me(c, [0.6, 0, -0.6 + 0.2 * k], {yaw: Math.PI, face: 'scared', l: [-1.5, 0.1], r: [-1.5, 0.1]})}
+      </>
+    );
+  }},
+
+  // ===== 4. discovery =====
+  {start: at(40), from: [[0, 3.4, 9.6], [0, 3.2, -4]], to: [[0, 1.7, 11.6], [0, 9.4, -2]], fov: 56, fovTo: 66, ease: 'out', roll: [0.05, -0.03], fade: 'white', view: (c) => (
+    <>
+      <Garage frame={c.f} />
+      <BalloonCloud frame={c.f} count={Math.round(60 + 270 * ramp(c.now, at(40), at(42)))} w={18.5} d={16} y={11.8} />
+      {garageDad(c, {})}
+    </>
+  )},
+  {start: at(42), from: [[0, 4.8, 10.6], [0, 8.2, -1]], to: [[0, 3.6, 9.4], [0, 7, -1]], fov: 60, orbit: [-34, 30], roll: [-0.1, 0.08], focus: 13, view: garage((c) => garageDad(c, {}))},
+  {start: at(44), from: [[0.8, 8.8, 17], [0, 4.4, 0]], to: [[-0.3, 3.9, 10.4], [-0.1, 2.7, 0]], fov: 48, orbit: [8, -4], view: garage((c) => (
+    <>
+      {garageDad(c, {})}
+      {me(c, [-2.8, 0, 7], {yaw: 2.8, face: 'shock'})}
+    </>
+  ), 280)},
+  {start: at(45), from: [[-4.2, 3.5, 5.7], [-0.3, 2.15, 1.0]], to: [[-3.1, 2.9, 4.8], [-0.35, 2.1, 1.1]], fov: 42, orbit: [-4, 14], roll: [-0.07, -0.02], view: garage((c) => garageDad(c, {}))},
+  {start: at(46), from: [[3.6, 1.1, 6.2], [-0.2, 2.5, 0.6]], to: [[2.3, 1.0, 4.9], [-0.3, 2.65, 0.7]], fov: 46, orbit: [6, -10], roll: [0.12, 0.05], view: garage((c) => garageDad(c, {}))},
+  {start: at(47), from: [[6.8, 5.8, -3.6], [-1.7, 2.4, 3]], to: [[5.8, 5, -2.4], [-1.5, 2.4, 2.8]], fov: 46, orbit: [4, -5], view: garage((c) => (
+    <>
+      {garageDad(c, {})}
+      {me(c, [-3, 0, 5.4], {yaw: 2.8, face: 'sad'})}
+    </>
+  ), 280)},
+  {start: at(48), from: [[0.9, 3.9, 8.2], [0, 2.9, 0]], to: [[0.15, 3.15, 5.2], [0, 3.15, 0]], fov: 40, orbit: [14, -4], view: garage((c) => garageDad(c, {face: c.now > at(49) && c.now < at(51) && c.f % 8 < 4 ? 'talk' : c.now > at(49) ? 'happy' : 'tired', up: c.now > at(49), cut: false}))},
+  {start: at(52), from: [[-4.4, 2.4, 6.6], [-0.9, 2.8, 0]], to: [[-3.4, 4.6, 8.8], [-0.9, 4.3, 0]], fov: 44, orbit: [-14, 26], roll: [0.08, -0.05], view: garage((c) => (
+    <>
+      {garageDad(c, {face: 'sad', newBalloon: pop(c.now, at(52, 0.35)) * (0.35 + 0.65 * ramp(c.now, at(52, 0.35), at(53)))})}
+      <Glow p={[-1.6, 2.6, 1.4]} size={2.8} color="#9a6bff" o={0.7 * (1 - ramp(c.now, at(52, 0.7), at(53)))} />
+    </>
+  ), 250)},
+
+  // ===== 5. truth =====
+  {start: at(53), from: [[0.4, 3.5, 9.2], [0, 2.9, 0]], to: [[0.1, 3.05, 3.9], [0, 2.95, 0]], fov: 24, fovTo: 46, fade: 'white', view: garage((c) => me(c, [0, 0, 0], {face: 'sad'}), 260)},
+  {start: at(54), from: [[1.2, 3.9, 5.5], [0.5, 2.8, -2]], to: [[1.5, 3.5, 4.6], [0.8, 2.6, -2]], fov: 40, fade: 'white', view: (c) => (
+    <>
+      <Kitchen frame={c.f} />
+      <Char who="dad" p={[0, 0, -2]} frame={c.f} face="tired" r={[-0.9, -0.1]} />
+    </>
+  )},
+  {start: at(55), from: [[1, 5.6, -2.8], [2.3, 2.5, -6]], to: [[2, 4.4, -3.4], [2.3, 2.5, -6]], fov: 40, fade: 'white', view: () => <Hall night />},
+  {start: at(56), from: [[2.4, 5.2, 6.6], [0, 2.6, 0.8]], to: [[1.4, 4.4, 5], [0, 2.7, 1]], fov: 40, fade: 'white', view: (c) => (
+    <>
+      <Kitchen frame={c.f} />
+      <Char who="dad" p={[-2.5, 0, 0.4]} yaw={0.9} frame={c.f} face="sad" head={[0.3, 0, 0]} />
+    </>
+  )},
+  {start: at(57), from: [[3.9, 2.2, 6.8], [-0.1, 2.6, 0.6]], to: [[2.7, 2.5, 5.8], [-0.2, 2.7, 0.7]], fov: 44, orbit: [14, -10], roll: [-0.06, 0], view: garage((c) => garageDad(c, {face: 'tired'}))},
+  {start: at(58), from: [[-4.5, 3.4, 7.2], [-0.1, 2.7, 0.5]], to: [[-6.8, 7.4, 13.6], [0, 5.4, 0]], fov: 50, orbit: [10, -10], view: garage((c) => garageDad(c, {face: 'tired'}), 300)},
+
+  // ===== 6. ending =====
+  {start: at(59), from: [[-1.3, 2.9, 5.6], [0, 3, 0]], to: [[-0.5, 3.35, 4.2], [0, 3.1, 0]], fov: 40, roll: [0.07, 0], view: garage((c) => garageDad(c, {face: c.now > at(60) ? (c.now < at(61) || (c.now > at(62) && c.f % 8 < 4) ? 'talk' : 'sad') : 'shock', up: c.now > at(59, 0.4), cut: false, look: -0.25 * ramp(c.now, at(59), at(59, 0.6))}))},
+  {start: at(63), orbit: [-8, 10], from: [[6, 4.6, 12], [1.6, 2.4, 0.5]], to: [[3.4, 4, 11.6], [1.3, 2.4, 0.5]], fov: 48, view: garage((c) => {
+    const k = ramp(c.now, at(63), at(63, 1.5));
+    const sat = k >= 1;
+    return (
+      <>
+        {garageDad(c, {face: 'sad', up: true, look: 0.5, cut: false})}
+        {sat ? <B s={[1.5, 0.55, 1.3]} c="#7a5636" p={[2.7, 0.3, 0.7]} /> : null}
+        {me(c, [lerp(5.5, 2.7, k), 0, lerp(4.5, 0.8, k)], {yaw: sat ? -0.55 : -2.4, walk: !sat, sit: sat, face: 'neutral', hold: 'scissors', r: sat ? [-1.1, -0.15] : [-0.3, 0.1]})}
+      </>
+    );
+  }, 280)},
+  {start: at(64), roll: [-0.03, 0], from: [[2.1, 3, 5.6], [2.6, 2.2, 0.7]], to: [[2.3, 2.8, 4.4], [2.6, 2.2, 0.7]], fov: 40, view: garage((c) => (
+    <>
+      {garageDad(c, {face: 'sad', up: true, look: 0.5, cut: false})}
+      <B s={[1.5, 0.55, 1.3]} c="#7a5636" p={[2.7, 0.3, 0.7]} />
+      {me(c, [2.7, 0, 0.8], {sit: true, yaw: -0.15, face: c.now > at(66) ? 'brave' : 'neutral', hold: 'scissors', r: [-1.1, -0.15]})}
+    </>
+  ), 280)},
+  {start: at(67), from: [[2.9, 2.5, 6.4], [2.6, 2.2, 0.7]], to: [[1.2, 5.8, 12.8], [1.7, 4.7, 0.5]], fov: 46, orbit: [16, -10], roll: [-0.05, 0.02], view: garage((c) => (
+    <>
+      {garageDad(c, {face: c.now > at(68, 0.5) ? 'sad' : 'tired', up: true, look: 0.55, cut: false})}
+      <B s={[1.5, 0.55, 1.3]} c="#7a5636" p={[2.7, 0.3, 0.7]} />
+      {me(c, [2.7, 0, 0.8], {sit: true, yaw: -0.25, face: 'brave', l: [-0.4 - 0.1 * ramp(c.now, at(68), at(68, 0.4)), 0.1 + 0.65 * ramp(c.now, at(68), at(68, 0.4))], balloons: [{c: 'black', len: 3.4, k: pop(c.now, at(68, 0.2)), dx: 0.9, dz: 0.4}]})}
+      <Glow p={[3.8, 1.7, 1.2]} size={3} color="#9a6bff" o={c.now > at(68, 0.2) ? 0.7 * (1 - ramp(c.now, at(68, 0.5), at(68, 2))) : 0} />
+    </>
+  ), 250)},
+];
+
+export const shotAt = (frame: number) => {
+  const now = frame / FPS;
+  let i = 0;
+  while (i + 1 < SHOTS.length && SHOTS[i + 1].start <= now) i++;
+  return {i, shot: SHOTS[i], end: SHOTS[i + 1]?.start ?? SHOTS[i].start + 8, now};
+};
+````
+
+## FILE: src/balloons/timing.ts
+
+````
+import data from './words.json';
+
+export const FPS = 30;
+export const PHRASES = data.phrases;
+export const WORDS = data.words;
+export const VOICE_END = data.total;
+export const DURATION = Math.ceil((data.total + 4) * FPS);
+
+/** Start time (s) of phrase i, plus an offset. */
+export const at = (i: number, off = 0) => PHRASES[i].s + off;
+````
+
+## FILE: src/balloons/words.json
+
+````
+{"total": 121.065, "words": [{"w": "In", "s": 0.154, "p": 0}, {"w": "this", "s": 0.431, "p": 0}, {"w": "town,", "s": 0.707, "p": 0}, {"w": "every", "s": 1.189, "p": 1}, {"w": "time", "s": 1.608, "p": 1}, {"w": "you", "s": 1.777, "p": 1}, {"w": "tell", "s": 1.946, "p": 1}, {"w": "a", "s": 2.115, "p": 1}, {"w": "lie,", "s": 2.284, "p": 1}, {"w": "a", "s": 2.591, "p": 2}, {"w": "balloon", "s": 2.832, "p": 2}, {"w": "appears,", "s": 3.252, "p": 2}, {"w": "tied", "s": 3.979, "p": 3}, {"w": "to", "s": 4.27, "p": 3}, {"w": "your", "s": 4.56, "p": 3}, {"w": "wrist.", "s": 4.851, "p": 3}, {"w": "A", "s": 5.964, "p": 4}, {"w": "small", "s": 6.162, "p": 4}, {"w": "lie", "s": 6.359, "p": 4}, {"w": "gets", "s": 6.557, "p": 4}, {"w": "a", "s": 6.754, "p": 4}, {"w": "white", "s": 6.952, "p": 4}, {"w": "balloon.", "s": 7.149, "p": 4}, {"w": "A", "s": 8.192, "p": 5}, {"w": "secret", "s": 8.441, "p": 5}, {"w": "gets", "s": 8.874, "p": 5}, {"w": "a", "s": 9.123, "p": 5}, {"w": "blue", "s": 9.372, "p": 5}, {"w": "one.", "s": 9.621, "p": 5}, {"w": "You", "s": 10.443, "p": 6}, {"w": "can", "s": 10.686, "p": 6}, {"w": "cut", "s": 10.93, "p": 6}, {"w": "the", "s": 11.173, "p": 6}, {"w": "string,", "s": 11.417, "p": 6}, {"w": "but", "s": 11.83, "p": 7}, {"w": "it", "s": 12.056, "p": 7}, {"w": "takes", "s": 12.282, "p": 7}, {"w": "all", "s": 12.675, "p": 7}, {"w": "night.", "s": 12.901, "p": 7}, {"w": "And", "s": 13.375, "p": 8}, {"w": "nobody", "s": 13.613, "p": 8}, {"w": "has", "s": 14.204, "p": 8}, {"w": "ever", "s": 14.442, "p": 8}, {"w": "seen", "s": 14.857, "p": 8}, {"w": "what", "s": 15.095, "p": 8}, {"w": "happens", "s": 15.333, "p": 8}, {"w": "when", "s": 15.748, "p": 8}, {"w": "a", "s": 15.986, "p": 8}, {"w": "lie", "s": 16.224, "p": 8}, {"w": "gets", "s": 16.462, "p": 8}, {"w": "too", "s": 16.7, "p": 8}, {"w": "big.", "s": 16.939, "p": 8}, {"w": "I'm", "s": 18.125, "p": 9}, {"w": "ten.", "s": 18.542, "p": 9}, {"w": "My", "s": 19.258, "p": 10}, {"w": "mom", "s": 19.507, "p": 10}, {"w": "has", "s": 19.755, "p": 10}, {"w": "three", "s": 20.004, "p": 10}, {"w": "white", "s": 20.252, "p": 10}, {"w": "balloons,", "s": 20.501, "p": 10}, {"w": "mostly", "s": 21.107, "p": 11}, {"w": "about", "s": 21.465, "p": 11}, {"w": "my", "s": 21.824, "p": 11}, {"w": "drawings.", "s": 22.03, "p": 11}, {"w": "My", "s": 23.33, "p": 12}, {"w": "teacher", "s": 23.513, "p": 12}, {"w": "has", "s": 23.831, "p": 12}, {"w": "a", "s": 24.014, "p": 12}, {"w": "blue", "s": 24.197, "p": 12}, {"w": "one", "s": 24.38, "p": 12}, {"w": "she", "s": 24.563, "p": 12}, {"w": "won't", "s": 24.746, "p": 12}, {"w": "talk", "s": 24.929, "p": 12}, {"w": "about.", "s": 25.112, "p": 12}, {"w": "But", "s": 25.68, "p": 13}, {"w": "my", "s": 25.903, "p": 13}, {"w": "dad", "s": 26.127, "p": 13}, {"w": "has", "s": 26.35, "p": 13}, {"w": "never", "s": 26.574, "p": 13}, {"w": "had", "s": 26.963, "p": 13}, {"w": "a", "s": 27.187, "p": 13}, {"w": "balloon.", "s": 27.41, "p": 13}, {"w": "Not", "s": 28.956, "p": 14}, {"w": "one.", "s": 29.26, "p": 14}, {"w": "Not", "s": 29.74, "p": 15}, {"w": "ever.", "s": 30.039, "p": 15}, {"w": "I", "s": 30.98, "p": 16}, {"w": "tell", "s": 31.216, "p": 16}, {"w": "everyone", "s": 31.451, "p": 16}, {"w": "at", "s": 32.206, "p": 16}, {"w": "school.", "s": 32.441, "p": 16}, {"w": "My", "s": 32.872, "p": 17}, {"w": "dad", "s": 33.059, "p": 17}, {"w": "is", "s": 33.245, "p": 17}, {"w": "the", "s": 33.432, "p": 17}, {"w": "most", "s": 33.619, "p": 17}, {"w": "honest", "s": 33.805, "p": 17}, {"w": "man", "s": 34.13, "p": 17}, {"w": "in", "s": 34.317, "p": 17}, {"w": "town.", "s": 34.503, "p": 17}, {"w": "Every", "s": 34.745, "p": 18}, {"w": "morning,", "s": 35.418, "p": 18}, {"w": "he", "s": 36.14, "p": 19}, {"w": "makes", "s": 36.322, "p": 19}, {"w": "me", "s": 36.639, "p": 19}, {"w": "pancakes.", "s": 36.948, "p": 19}, {"w": "He", "s": 37.6, "p": 20}, {"w": "wears", "s": 37.896, "p": 20}, {"w": "long", "s": 38.193, "p": 20}, {"w": "sleeves,", "s": 38.489, "p": 20}, {"w": "even", "s": 39.245, "p": 21}, {"w": "in", "s": 39.354, "p": 21}, {"w": "summer.", "s": 39.417, "p": 21}, {"w": "There", "s": 40.23, "p": 22}, {"w": "are", "s": 40.384, "p": 22}, {"w": "always", "s": 40.537, "p": 22}, {"w": "scissors", "s": 40.805, "p": 22}, {"w": "next", "s": 41.072, "p": 22}, {"w": "to", "s": 41.226, "p": 22}, {"w": "the", "s": 42.366, "p": 22}, {"w": "front", "s": 42.52, "p": 22}, {"w": "door.", "s": 42.673, "p": 22}, {"w": "And", "s": 43.028, "p": 23}, {"w": "lately", "s": 43.171, "p": 23}, {"w": "he's", "s": 43.526, "p": 23}, {"w": "been", "s": 43.669, "p": 23}, {"w": "really", "s": 43.811, "p": 23}, {"w": "tired.", "s": 44.06, "p": 23}, {"w": "\"Just", "s": 45.1, "p": 24}, {"w": "work,", "s": 45.365, "p": 24}, {"w": "buddy,\"", "s": 45.92, "p": 25}, {"w": "he", "s": 46.94, "p": 26}, {"w": "says.", "s": 47.245, "p": 26}, {"w": "And", "s": 47.55, "p": 27}, {"w": "he", "s": 47.759, "p": 27}, {"w": "smiles.", "s": 47.967, "p": 27}, {"w": "Then", "s": 48.586, "p": 28}, {"w": "one", "s": 48.867, "p": 28}, {"w": "night,", "s": 49.148, "p": 28}, {"w": "I", "s": 50.0, "p": 29}, {"w": "woke", "s": 50.144, "p": 29}, {"w": "up", "s": 50.287, "p": 29}, {"w": "to", "s": 50.431, "p": 29}, {"w": "a", "s": 50.575, "p": 29}, {"w": "sound.", "s": 51.551, "p": 29}, {"w": "Snip.", "s": 52.392, "p": 30}, {"w": "Snip.", "s": 53.366, "p": 31}, {"w": "Snip.", "s": 54.665, "p": 32}, {"w": "It", "s": 55.85, "p": 33}, {"w": "was", "s": 55.995, "p": 33}, {"w": "coming", "s": 56.465, "p": 33}, {"w": "from", "s": 56.717, "p": 33}, {"w": "the", "s": 56.862, "p": 33}, {"w": "garage.", "s": 57.008, "p": 33}, {"w": "The", "s": 57.73, "p": 34}, {"w": "clock", "s": 57.95, "p": 34}, {"w": "said", "s": 58.169, "p": 34}, {"w": "three", "s": 58.389, "p": 34}, {"w": "in", "s": 58.608, "p": 34}, {"w": "the", "s": 58.828, "p": 34}, {"w": "morning.", "s": 59.048, "p": 34}, {"w": "I", "s": 59.98, "p": 35}, {"w": "grabbed", "s": 60.074, "p": 35}, {"w": "my", "s": 60.238, "p": 35}, {"w": "flashlight", "s": 60.332, "p": 35}, {"w": "and", "s": 61.588, "p": 35}, {"w": "went", "s": 61.682, "p": 35}, {"w": "downstairs.", "s": 61.776, "p": 35}, {"w": "The", "s": 62.33, "p": 36}, {"w": "garage", "s": 62.5, "p": 36}, {"w": "door", "s": 62.797, "p": 36}, {"w": "was", "s": 63.331, "p": 36}, {"w": "open,", "s": 63.502, "p": 36}, {"w": "just", "s": 63.95, "p": 37}, {"w": "a", "s": 64.257, "p": 37}, {"w": "little.", "s": 64.563, "p": 37}, {"w": "And", "s": 65.45, "p": 38}, {"w": "something", "s": 65.643, "p": 38}, {"w": "black", "s": 66.123, "p": 38}, {"w": "was", "s": 66.317, "p": 38}, {"w": "pressing", "s": 66.51, "p": 38}, {"w": "against", "s": 66.847, "p": 38}, {"w": "the", "s": 67.183, "p": 38}, {"w": "gap.", "s": 67.377, "p": 38}, {"w": "I", "s": 68.087, "p": 39}, {"w": "pushed", "s": 68.279, "p": 39}, {"w": "the", "s": 68.613, "p": 39}, {"w": "door.", "s": 68.805, "p": 39}, {"w": "Balloons.", "s": 70.148, "p": 40}, {"w": "Hundreds", "s": 71.747, "p": 41}, {"w": "of", "s": 72.184, "p": 41}, {"w": "them.", "s": 72.435, "p": 41}, {"w": "Black", "s": 72.998, "p": 42}, {"w": "ones.", "s": 73.462, "p": 42}, {"w": "They", "s": 74.83, "p": 43}, {"w": "covered", "s": 75.072, "p": 43}, {"w": "the", "s": 75.674, "p": 43}, {"w": "whole", "s": 75.916, "p": 43}, {"w": "ceiling.", "s": 76.158, "p": 43}, {"w": "And", "s": 77.16, "p": 44}, {"w": "in", "s": 77.761, "p": 44}, {"w": "the", "s": 77.994, "p": 44}, {"w": "middle", "s": 78.227, "p": 44}, {"w": "sat", "s": 78.46, "p": 44}, {"w": "my", "s": 78.694, "p": 44}, {"w": "dad,", "s": 78.927, "p": 44}, {"w": "with", "s": 79.62, "p": 45}, {"w": "red", "s": 79.856, "p": 45}, {"w": "marks", "s": 80.092, "p": 45}, {"w": "all", "s": 80.328, "p": 45}, {"w": "over", "s": 80.564, "p": 45}, {"w": "his", "s": 80.975, "p": 45}, {"w": "wrists,", "s": 81.414, "p": 45}, {"w": "cutting", "s": 81.89, "p": 46}, {"w": "another", "s": 82.33, "p": 46}, {"w": "string.", "s": 82.957, "p": 46}, {"w": "He", "s": 83.684, "p": 47}, {"w": "didn't", "s": 83.859, "p": 47}, {"w": "see", "s": 84.033, "p": 47}, {"w": "me.", "s": 84.207, "p": 47}, {"w": "He", "s": 84.544, "p": 48}, {"w": "was", "s": 84.847, "p": 48}, {"w": "practicing.", "s": 85.149, "p": 48}, {"w": "\"I'm", "s": 86.866, "p": 49}, {"w": "fine,", "s": 87.274, "p": 49}, {"w": "buddy,\"", "s": 87.682, "p": 50}, {"w": "he", "s": 88.064, "p": 51}, {"w": "whispered.", "s": 88.237, "p": 51}, {"w": "And", "s": 89.148, "p": 52}, {"w": "a", "s": 89.436, "p": 52}, {"w": "new", "s": 89.723, "p": 52}, {"w": "black", "s": 90.011, "p": 52}, {"w": "balloon", "s": 90.299, "p": 52}, {"w": "grew", "s": 90.799, "p": 52}, {"w": "from", "s": 91.087, "p": 52}, {"w": "his", "s": 91.375, "p": 52}, {"w": "hand.", "s": 91.662, "p": 52}, {"w": "Then", "s": 92.33, "p": 53}, {"w": "I", "s": 92.656, "p": 53}, {"w": "understood.", "s": 92.982, "p": 53}, {"w": "The", "s": 94.136, "p": 54}, {"w": "long", "s": 94.38, "p": 54}, {"w": "sleeves.", "s": 94.623, "p": 54}, {"w": "The", "s": 95.567, "p": 55}, {"w": "scissors.", "s": 95.962, "p": 55}, {"w": "The", "s": 97.172, "p": 56}, {"w": "pancakes", "s": 97.472, "p": 56}, {"w": "he", "s": 97.898, "p": 56}, {"w": "never", "s": 98.07, "p": 56}, {"w": "ate.", "s": 98.37, "p": 56}, {"w": "My", "s": 99.43, "p": 57}, {"w": "dad", "s": 99.666, "p": 57}, {"w": "wasn't", "s": 99.902, "p": 57}, {"w": "the", "s": 100.137, "p": 57}, {"w": "most", "s": 100.373, "p": 57}, {"w": "honest", "s": 100.609, "p": 57}, {"w": "man", "s": 101.02, "p": 57}, {"w": "in", "s": 101.255, "p": 57}, {"w": "town.", "s": 101.491, "p": 57}, {"w": "He", "s": 102.61, "p": 58}, {"w": "was", "s": 102.794, "p": 58}, {"w": "just", "s": 102.977, "p": 58}, {"w": "the", "s": 103.161, "p": 58}, {"w": "one", "s": 103.344, "p": 58}, {"w": "who", "s": 103.528, "p": 58}, {"w": "woke", "s": 103.712, "p": 58}, {"w": "up", "s": 103.895, "p": 58}, {"w": "earliest.", "s": 104.079, "p": 58}, {"w": "He", "s": 105.487, "p": 59}, {"w": "finally", "s": 105.709, "p": 59}, {"w": "looked", "s": 106.261, "p": 59}, {"w": "up.", "s": 106.648, "p": 59}, {"w": "\"Are", "s": 107.497, "p": 60}, {"w": "you", "s": 107.784, "p": 60}, {"w": "scared?\"", "s": 108.071, "p": 60}, {"w": "he", "s": 108.657, "p": 61}, {"w": "asked.", "s": 108.799, "p": 61}, {"w": "\"Because", "s": 109.745, "p": 62}, {"w": "I", "s": 110.171, "p": 62}, {"w": "am.\"", "s": 110.415, "p": 62}, {"w": "I", "s": 111.336, "p": 63}, {"w": "took", "s": 111.519, "p": 63}, {"w": "the", "s": 111.701, "p": 63}, {"w": "scissors", "s": 111.884, "p": 63}, {"w": "and", "s": 112.202, "p": 63}, {"w": "sat", "s": 112.385, "p": 63}, {"w": "down", "s": 112.567, "p": 63}, {"w": "next", "s": 112.75, "p": 63}, {"w": "to", "s": 112.932, "p": 63}, {"w": "him.", "s": 113.115, "p": 63}, {"w": "\"No,\"", "s": 114.358, "p": 64}, {"w": "I", "s": 114.975, "p": 65}, {"w": "said.", "s": 115.121, "p": 65}, {"w": "\"I'm", "s": 116.1, "p": 66}, {"w": "not", "s": 116.269, "p": 66}, {"w": "scared", "s": 116.438, "p": 66}, {"w": "at", "s": 116.733, "p": 66}, {"w": "all.\"", "s": 116.902, "p": 66}, {"w": "And", "s": 118.06, "p": 67}, {"w": "for", "s": 118.28, "p": 67}, {"w": "the", "s": 118.5, "p": 67}, {"w": "first", "s": 118.72, "p": 67}, {"w": "time", "s": 118.94, "p": 67}, {"w": "in", "s": 119.16, "p": 67}, {"w": "my", "s": 119.38, "p": 67}, {"w": "life,", "s": 119.6, "p": 67}, {"w": "I", "s": 120.0, "p": 68}, {"w": "got", "s": 120.215, "p": 68}, {"w": "a", "s": 120.43, "p": 68}, {"w": "black", "s": 121.01, "p": 68}, {"w": "balloon.", "s": 121.226, "p": 68}], "phrases": [{"s": 0.154, "e": 0.983, "text": "In this town,"}, {"s": 1.189, "e": 2.453, "text": "every time you tell a lie,"}, {"s": 2.591, "e": 3.673, "text": "a balloon appears,"}, {"s": 3.979, "e": 5.142, "text": "tied to your wrist."}, {"s": 5.964, "e": 7.493, "text": "A small lie gets a white balloon."}, {"s": 8.192, "e": 9.87, "text": "A secret gets a blue one."}, {"s": 10.443, "e": 11.66, "text": "You can cut the string,"}, {"s": 11.83, "e": 13.127, "text": "but it takes all night."}, {"s": 13.375, "e": 17.177, "text": "And nobody has ever seen what happens when a lie gets too big."}, {"s": 18.125, "e": 18.96, "text": "I'm ten."}, {"s": 19.258, "e": 20.934, "text": "My mom has three white balloons,"}, {"s": 21.107, "e": 22.95, "text": "mostly about my drawings."}, {"s": 23.33, "e": 25.43, "text": "My teacher has a blue one she won't talk about."}, {"s": 25.68, "e": 27.799, "text": "But my dad has never had a balloon."}, {"s": 28.956, "e": 29.565, "text": "Not one."}, {"s": 29.74, "e": 30.56, "text": "Not ever."}, {"s": 30.98, "e": 32.677, "text": "I tell everyone at school."}, {"s": 32.872, "e": 34.69, "text": "My dad is the most honest man in town."}, {"s": 34.745, "e": 35.89, "text": "Every morning,"}, {"s": 36.14, "e": 37.4, "text": "he makes me pancakes."}, {"s": 37.6, "e": 39.005, "text": "He wears long sleeves,"}, {"s": 39.245, "e": 39.527, "text": "even in summer."}, {"s": 40.23, "e": 42.827, "text": "There are always scissors next to the front door."}, {"s": 43.028, "e": 45.1, "text": "And lately he's been really tired."}, {"s": 45.1, "e": 45.629, "text": "\"Just work,"}, {"s": 45.92, "e": 46.337, "text": "buddy,\""}, {"s": 46.94, "e": 47.55, "text": "he says."}, {"s": 47.55, "e": 48.33, "text": "And he smiles."}, {"s": 48.586, "e": 49.43, "text": "Then one night,"}, {"s": 50.0, "e": 51.695, "text": "I woke up to a sound."}, {"s": 52.392, "e": 52.661, "text": "Snip."}, {"s": 53.366, "e": 54.19, "text": "Snip."}, {"s": 54.665, "e": 55.45, "text": "Snip."}, {"s": 55.85, "e": 57.26, "text": "It was coming from the garage."}, {"s": 57.73, "e": 59.43, "text": "The clock said three in the morning."}, {"s": 59.98, "e": 61.94, "text": "I grabbed my flashlight and went downstairs."}, {"s": 62.33, "e": 63.799, "text": "The garage door was open,"}, {"s": 63.95, "e": 64.87, "text": "just a little."}, {"s": 65.45, "e": 67.57, "text": "And something black was pressing against the gap."}, {"s": 68.087, "e": 69.157, "text": "I pushed the door."}, {"s": 70.148, "e": 70.711, "text": "Balloons."}, {"s": 71.747, "e": 72.686, "text": "Hundreds of them."}, {"s": 72.998, "e": 74.45, "text": "Black ones."}, {"s": 74.83, "e": 76.58, "text": "They covered the whole ceiling."}, {"s": 77.16, "e": 79.16, "text": "And in the middle sat my dad,"}, {"s": 79.62, "e": 81.65, "text": "with red marks all over his wrists,"}, {"s": 81.89, "e": 83.21, "text": "cutting another string."}, {"s": 83.684, "e": 84.382, "text": "He didn't see me."}, {"s": 84.544, "e": 85.899, "text": "He was practicing."}, {"s": 86.866, "e": 87.682, "text": "\"I'm fine,"}, {"s": 87.682, "e": 87.932, "text": "buddy,\""}, {"s": 88.064, "e": 88.668, "text": "he whispered."}, {"s": 89.148, "e": 91.95, "text": "And a new black balloon grew from his hand."}, {"s": 92.33, "e": 93.79, "text": "Then I understood."}, {"s": 94.136, "e": 95.047, "text": "The long sleeves."}, {"s": 95.567, "e": 96.65, "text": "The scissors."}, {"s": 97.172, "e": 98.542, "text": "The pancakes he never ate."}, {"s": 99.43, "e": 101.727, "text": "My dad wasn't the most honest man in town."}, {"s": 102.61, "e": 104.398, "text": "He was just the one who woke up earliest."}, {"s": 105.487, "e": 106.87, "text": "He finally looked up."}, {"s": 107.497, "e": 108.57, "text": "\"Are you scared?\""}, {"s": 108.657, "e": 109.046, "text": "he asked."}, {"s": 109.745, "e": 110.66, "text": "\"Because I am.\""}, {"s": 111.336, "e": 113.297, "text": "I took the scissors and sat down next to him."}, {"s": 114.358, "e": 114.608, "text": "\"No,\""}, {"s": 114.975, "e": 115.267, "text": "I said."}, {"s": 116.1, "e": 117.071, "text": "\"I'm not scared at all.\""}, {"s": 118.06, "e": 119.82, "text": "And for the first time in my life,"}, {"s": 120.0, "e": 121.6, "text": "I got a black balloon."}]}
+````
+
+## FILE: scripts/balloon-audio.py
+
+````
+"""Original music + synthesized SFX, ducked under the narration. Writes public/balloons.wav."""
+import json, wave, subprocess
+import numpy as np
+SR = 48000
+w = json.load(open('src/balloons/words.json'))
+P = [p['s'] for p in w['phrases']]
+LEN = int((w['total'] + 4) * SR)
+rng = np.random.default_rng(5)
+music, sfx = np.zeros((LEN, 2)), np.zeros((LEN, 2))
+hz = lambda m: 440 * 2 ** ((m - 69) / 12)
+def put(bus, t, sig, vol, pan=0.0):
+    a = int(t * SR); b = min(LEN, a + len(sig))
+    if a < 0 or a >= LEN: return
+    bus[a:b, 0] += sig[:b-a] * vol * (1 - max(0, pan)); bus[a:b, 1] += sig[:b-a] * vol * (1 + min(0, pan))
+def tt(d): return np.arange(int(d * SR)) / SR
+def piano(m, d=2.2):
+    t = tt(d); f = hz(m)
+    s = sum(a * np.sin(2*np.pi*f*k*t) * np.exp(-t*(1.6+k*1.3)) for k, a in ((1,1),(2,.42),(3,.2),(4,.09)))
+    return s * np.minimum(1, t/0.006) * np.minimum(1, (d-t)/0.1)
+def pad(m, d, att=1.2):
+    t = tt(d); f = hz(m)
+    s = sum(np.sin(2*np.pi*f*det*t + i) + .25*np.sin(4*np.pi*f*det*t) for i, det in enumerate((0.996, 1.0, 1.005)))
+    return s/3 * np.minimum(1, t/att) * np.minimum(1, (d-t)/att)
+def noise(d, smooth):
+    x = rng.standard_normal(int(d*SR))
+    k = max(1, int(smooth)); return np.convolve(x, np.ones(k)/k, 'same') * np.sqrt(k)
+def sweep(f0, f1, d):
+    t = tt(d); return np.sin(2*np.pi*np.cumsum(np.linspace(f0, f1, len(t)))/SR)
+
+night, reveal, truth, end = P[28], P[40], P[53], w['total'] + 4
+# 1) curious: gentle arpeggios
+chords = [(48,[60,64,67,72]), (45,[57,60,64,69]), (41,[57,60,65,69]), (43,[55,59,62,67])]
+t, i, beat = 0.0, 0, 0.30
+while t < night - 0.4:
+    root, ch = chords[(i//8) % 4]
+    put(music, t, piano(ch[[0,2,1,3,2,1,3,2][i%8]]+12, 1.4), 0.10, 0.35*np.sin(i))
+    if i % 8 == 0:
+        put(music, t, piano(root, 2.4), 0.16)
+        for n in ch[:3]: put(music, t, pad(n, min(2.9, night-t), 0.7), 0.022)
+    t += beat; i += 1
+# 2) suspense: drone, ticking pulse, rising
+for n, v in ((33,.12), (40,.06), (45,.035)): put(music, night, pad(n, reveal-night, 2.5), v)
+t = night + 1; step = 0.62
+while t < reveal - 0.5:
+    k = (t-night)/(reveal-night)
+    put(music, t, piano(45 + int(k*3), 0.35), 0.07 + 0.12*k)
+    put(music, t+step/2, pad(76 + int(k*5), 0.22, 0.05), 0.012 + 0.03*k, 0.4)
+    t += step; step = max(0.3, step*0.975)
+put(music, reveal-3.2, pad(57, 3.2, 3.0) + sweep(110, 330, 3.2)*np.linspace(0,1,int(3.2*SR))**2*.5, 0.08)
+# 3) reveal: deep swell, then sparse minor piano
+put(sfx, reveal, sweep(95, 32, 2.5)*np.exp(-tt(2.5)*1.6), 0.55)
+put(sfx, reveal, noise(1.6, 60)*np.exp(-tt(1.6)*2.6), 0.14)
+for n in (45, 52, 57, 60): put(music, reveal, pad(n, truth-reveal, 2.0), 0.035)
+for k, n in enumerate([69,72,76,71, 69,67,64,65, 69,72,77,76, 71,69,68,64]):
+    s = reveal + 2.2 + k*1.5
+    if s < truth-1: put(music, s, piano(n, 2.6), 0.10, 0.2*(-1)**k)
+# 4) truth + ending: warm, slowly swelling
+prog = [(41,[57,60,65]), (36,[55,60,64]), (43,[55,59,62]), (45,[57,60,64])]
+t, i = truth, 0
+while t < end - 1:
+    root, ch = prog[i % 4]; g = 1 + 0.9*(t-truth)/(end-truth)
+    put(music, t, piano(root, 3.2), 0.13*g)
+    for n in ch: put(music, t, pad(n, min(3.5, end-t), 1.1), 0.03*g)
+    for j, n in enumerate([ch[0]+12, ch[1]+12, ch[2]+12, ch[1]+24]): put(music, t+j*0.75, piano(n, 2.0), 0.075*g, 0.3*(-1)**j)
+    t += 3.0; i += 1
+# ---- sound effects ----
+def bloop(t, v=0.17):
+    put(sfx, t, sweep(260, 820, 0.16)*np.exp(-tt(.16)*14), v)
+    put(sfx, t+0.07, piano(88, 0.9), v*0.35)
+def snip(t, v=0.45):
+    for d in (0, 0.085): put(sfx, t+d, np.diff(noise(0.06, 2), prepend=0)*np.exp(-tt(.06)*90) + np.sin(2*np.pi*4200*tt(.06))*np.exp(-tt(.06)*70)*.35, v)
+def whoosh(t, v=0.12): put(sfx, t-0.22, noise(0.5, 30)*np.sin(np.pi*tt(.5)/.5)**3, v)
+def step(t, v=0.18): put(sfx, t, noise(0.12, 90)*np.exp(-tt(.12)*38), v)
+def creak(t, d=1.1, v=0.07):
+    f = 190 + 60*np.sin(2*np.pi*1.7*tt(d)) + 25*noise(d, 2000)
+    saw = (np.cumsum(f)/SR % 1) - .5
+    put(sfx, t, saw*(0.5+0.5*np.sign(np.sin(2*np.pi*23*tt(d))))*np.sin(np.pi*tt(d)/d), v)
+for s in (P[2]+.05, P[4]+.9, P[5]+.8, P[10]+.9, P[10]+1.12, P[10]+1.34): bloop(s)
+for k in range(6): bloop(P[0]+0.3+k*0.07, 0.05)
+CUTS = json.load(open('src/balloons/cuts.json'))
+at = lambda i, o: P[i] + o
+def strain(t, v):  # string creaking under the blades just before a snip
+    d = 0.22; x = tt(d)
+    put(sfx, t - d, np.sin(2*np.pi*np.cumsum(520 + 900*x/d + 60*np.sin(2*np.pi*38*x))/SR) * (x/d)**2, v)
+def twang(t, v):  # the loose string springing apart
+    put(sfx, t + .02, sweep(640, 240, 0.22)*np.exp(-tt(.22)*13)*(1 + .5*np.sin(2*np.pi*31*tt(.22))), v)
+for i, o in CUTS['bed']: s = at(i, o); strain(s, .015); snip(s - .02, 0.22); twang(s, .05)
+for i in (9, 18, 28, 40, 53, 54, 55, 56): whoosh(P[i])
+for i in CUTS['macro']: s = P[i] + CUTS['macroDelay']; strain(s, .05); snip(s - .02, 0.75); twang(s, .13)
+t = P[34]
+while t < P[35]: put(sfx, t, np.sin(2*np.pi*2100*tt(.03))*np.exp(-tt(.03)*160), 0.22); t += 0.5
+for k in range(6): step(P[35]+0.25+k*0.33)
+creak(P[36]); creak(P[39]+.25, 1.3, 0.1)
+for i, o in CUTS['garage']: s = at(i, o); strain(s, .022); snip(s - .02, 0.32); twang(s, .07); whoosh(s + .45, .05)
+bloop(P[52]+.35, 0.12); put(sfx, P[52]+.35, sweep(220, 70, 1.2)*np.exp(-tt(1.2)*2.5), 0.2)
+for k in range(4): step(P[63]+0.1+k*0.34, 0.13)
+bloop(P[68]+.18, 0.2)
+for k, n in enumerate((72, 76, 79, 84)): put(sfx, P[68]+.4+k*.12, piano(n, 3.0), 0.08)
+
+# ---- voice + ducking ----
+raw = subprocess.run(['ffmpeg','-loglevel','error','-i','voice/voice_fast.wav','-ac','1','-ar',str(SR),'-f','f32le','-'],capture_output=True).stdout
+v = np.frombuffer(raw, np.float32).astype(float)
+voice = np.zeros(LEN); voice[:len(v)] = v[:LEN]
+voice *= 0.13 / np.sqrt(np.mean(voice[np.abs(voice) > 0.01]**2))
+def smooth(x, n):  # fast moving average
+    c = np.cumsum(np.concatenate([np.zeros(n//2+1), x, np.zeros(n - n//2)]))
+    return (c[n:n+len(x)] - c[:len(x)]) / n
+env = np.sqrt(np.maximum(smooth(voice**2, 4800), 0))
+duck = smooth(np.clip(env/0.05, 0, 1), 14400)
+fade = np.clip((LEN/SR - np.arange(LEN)/SR)/2.0, 0, 1)
+import sys
+USER = 'user' in sys.argv
+CUT = 76.8  # the TikTok end jingle starts after this
+if USER:
+    # the track the user added (a TikTok screen recording): cut its outro, loop with a 3 s crossfade
+    r = subprocess.run(['ffmpeg','-loglevel','error','-i','../music_bacground.mp4','-vn','-ac','2','-ar',str(SR),'-t',str(CUT),'-f','f32le','-'],capture_output=True).stdout
+    u = np.frombuffer(r, np.float32).astype(float).reshape(-1, 2)
+    u = u * (0.055 / np.sqrt(np.mean(u**2)))
+    X = 3 * SR; k = np.linspace(0, 1, X)[:, None]
+    loop = u.copy()
+    while len(loop) < LEN:
+        loop = np.concatenate([loop[:-X], loop[-X:]*(1-k) + u[:X]*k, u[X:]])
+    music = loop[:LEN] * np.minimum(1, np.arange(LEN)/SR/0.8)[:, None]
+    sfx = sfx * 0.9
+mix = voice[:, None] + music*((1 - 0.5*duck)*fade*0.8)[:, None] + sfx*(fade*0.75)[:, None]
+mix = np.tanh(mix*1.05)
+OUT = 'public/balloons_usermusic.wav' if USER else 'public/balloons.wav'
+with wave.open('out/mix_raw.wav', 'wb') as f:
+    f.setnchannels(2); f.setsampwidth(2); f.setframerate(SR); f.writeframes((np.clip(mix, -1, 1)*32767).astype('<i2').tobytes())
+subprocess.run(['ffmpeg','-y','-loglevel','error','-i','out/mix_raw.wav','-af','loudnorm=I=-15:TP=-1.5:LRA=11','-ar',str(SR),OUT], check=True)
+print(OUT, LEN/SR, 's')
+````
+
+## FILE: scripts/stills.mjs
+
+````
+import {bundle} from '@remotion/bundler';
+import {renderStill, selectComposition} from '@remotion/renderer';
+const [list, id = 'Balloons', dir = 'out/stills'] = process.argv.slice(2);
+const serveUrl = await bundle({entryPoint: 'src/index.tsx'});
+const chromiumOptions = {gl: 'angle'};
+const composition = await selectComposition({serveUrl, id, chromiumOptions});
+let n = 0;
+for (const sec of list.split(',').map(Number)) {
+  const frame = Math.min(composition.durationInFrames - 1, Math.round(sec * composition.fps));
+  await renderStill({serveUrl, composition, frame, output: `${dir}/s${String(n++).padStart(3, '0')}.jpg`, imageFormat: 'jpeg', scale: 0.25, chromiumOptions});
+}
+console.log('stills', n);
+````
+
+## FILE: scripts/shot-times.py
+
+````
+# mid-point (60 %) of every shot, for review stills
+import re, json
+w = json.load(open('src/balloons/words.json'))['phrases']
+src = open('src/balloons/shots.tsx', encoding='utf-8').read().split('export const SHOTS')[1]
+s = []
+for m in re.finditer(r'start: (0|at\((\d+)\))|\.\.\.\[30, 31, 32\]', src):
+    if m.group(0).startswith('...'): s += [w[i]['s'] for i in (30, 31, 32)]
+    elif m.group(1) == '0': s.append(0)
+    else: s.append(w[int(m.group(2))]['s'])
+s = sorted(set(s)) + [json.load(open('src/balloons/words.json'))['total']]
+print(','.join(f'{a + (b - a) * 0.7:.2f}' for a, b in zip(s, s[1:])))
+````
+
+## FILE: voice/tts.py
+
+````
+"""One Gemini TTS call for the whole script. Usage: python voice/tts.py"""
+import re, wave
+from google import genai
+from google.genai import types
+
+md = open('script/balloons.md', encoding='utf-8').read().split('## Script')[1].split('## What we need')[0]
+sections = []
+for block in re.split(r'\n\*\*\d\. ', md)[1:]:
+    lines = [l.strip() for l in block.split('\n')[1:] if l.strip() and not l.startswith('*')]
+    sections.append(' '.join(lines))
+text = '\n\n'.join(sections)
+open('voice/narration.txt', 'w', encoding='utf-8').write(text)
+
+direction = (
+    "Read as a youthful, emotive boy storyteller with a bright, light, slightly breathy voice and a General American accent. "
+    "Begin curious and lively at a brisk natural pace. Build tension and speed up from 'Then one night'. "
+    "After 'Balloons. Hundreds of them.' turn soft, hushed, vulnerable and bittersweet, with longer pauses. "
+    "Take a clear beat before each reveal. Read only the story:\n\n"
+)
+client = genai.Client()
+r = client.models.generate_content(
+    model='gemini-3.8-flash-tts',
+    contents=direction + text,
+    config=types.GenerateContentConfig(
+        temperature=0.6,
+        response_modalities=['AUDIO'],
+        speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
+            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name='Puck'))),
+    ),
+)
+data = b''.join(p.inline_data.data for p in r.candidates[0].content.parts if p.inline_data)
+with wave.open('voice/voice.wav', 'wb') as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000); w.writeframes(data)
+print('seconds', len(data) / 48000, 'words', len(text.split()))
+````
+
+## FILE: voice/times.py
+
+````
+"""Phrase start/end times of our own narration (Gemini), saved to voice/phrases.json."""
+import json, re
+from google import genai
+from google.genai import types
+text = open('voice/narration.txt', encoding='utf-8').read().replace('\n', ' ')
+phrases = [p.strip() for p in re.findall(r'[^.,!?:]+[.,!?:]+["”]?', text) if p.strip()]
+c = genai.Client()
+f = c.files.upload(file='voice/voice_fast.wav')
+prompt = ('The audio reads these numbered phrases in order. For EVERY phrase give the exact time in seconds (two decimals) when its first word starts and its last word ends. '
+          'Return JSON: a list of {"i":number,"s":seconds,"e":seconds}, seconds as plain numbers from the start of the file.\n'
+          + '\n'.join(f'{i}. {p}' for i, p in enumerate(phrases)))
+import time
+for attempt in range(8):
+    try:
+        r = c.models.generate_content(model='gemini-3.8-flash', contents=[f, prompt], config=types.GenerateContentConfig(response_mime_type='application/json', temperature=0))
+        break
+    except Exception as ex:
+        print('retry', str(ex)[:90]); time.sleep(40)
+t = json.loads(r.text)
+json.dump(t, open('voice/phrases.json', 'w'))
+c.files.delete(name=f.name)
+print(len(phrases), len(t))
+for p, x in zip(phrases, t): print(x['i'], x['s'], x['e'], p)
+````
+
+## FILE: voice/words.py
+
+````
+"""voice/phrases.json (phrase times) + pauses -> src/balloons/words.json (word-by-word captions)."""
+import json, re, subprocess, wave
+log = subprocess.run(['ffmpeg','-hide_banner','-i','voice/voice_fast.wav','-af','silencedetect=n=-40dB:d=0.12','-f','null','-'],capture_output=True,text=True,encoding='utf-8',errors='ignore').stderr
+st = [float(x) for x in re.findall(r'silence_start: (-?[\d.]+)', log)]
+en = [float(x) for x in re.findall(r'silence_end: ([\d.]+)', log)]
+sil = list(zip(st, en))
+with wave.open('voice/voice_fast.wav') as w: total = w.getnframes()/w.getframerate()
+text = open('voice/narration.txt',encoding='utf-8').read().replace('\n',' ')
+phr = [p.split() for p in re.findall(r'[^.,!?:]+[.,!?:]+["”]?', text) if p.split()]
+times = json.load(open('voice/phrases.json'))
+def snap(t, edges):
+    near = [x for x in edges if abs(x-t) < 0.4]
+    return min(near, key=lambda x: abs(x-t)) if near else t
+def syl(w): return max(1, len(re.findall(r'[aeiouy]+', w.lower().rstrip('e.,!?"') or 'a'))) + 0.35
+words, phrases, last = [], [], 0.0
+for i,(p,t) in enumerate(zip(phr,times)):
+    a = max(snap(t['s'], en), last); b = max(snap(t['e'], st), a+0.25)
+    inner = [(x,y) for x,y in sil if x > a+0.05 and y < b-0.05]
+    dur = b-a-sum(y-x for x,y in inner); ws=[syl(w) for w in p]; acc=0
+    for w,v in zip(p,ws):
+        u = a+acc
+        for x,y in inner:
+            if u >= x: u += y-x
+        words.append({'w':w,'s':round(u,3),'p':i}); acc += dur*v/sum(ws)
+    phrases.append({'s':round(a,3),'e':round(b,3),'text':' '.join(p)}); last=b
+json.dump({'total':round(total,3),'words':words,'phrases':phrases}, open('src/balloons/words.json','w'))
+print(len(words),'words', total,'s')
+````
+
+## FILE: voice/narration.txt
+
+````
+In this town, every time you tell a lie, a balloon appears, tied to your wrist. A small lie gets a white balloon. A secret gets a blue one. You can cut the string, but it takes all night. And nobody has ever seen what happens when a lie gets too big.
+
+I'm ten. My mom has three white balloons, mostly about my drawings. My teacher has a blue one she won't talk about. But my dad has never had a balloon. Not one. Not ever. I tell everyone at school. My dad is the most honest man in town. Every morning, he makes me pancakes. He wears long sleeves, even in summer. There are always scissors next to the front door. And lately he's been really tired. "Just work, buddy," he says. And he smiles.
+
+Then one night, I woke up to a sound. Snip. Snip. Snip. It was coming from the garage. The clock said three in the morning. I grabbed my flashlight and went downstairs. The garage door was open, just a little. And something black was pressing against the gap.
+
+I pushed the door. Balloons. Hundreds of them. Black ones. They covered the whole ceiling. And in the middle sat my dad, with red marks all over his wrists, cutting another string. He didn't see me. He was practicing. "I'm fine, buddy," he whispered. And a new black balloon grew from his hand.
+
+Then I understood. The long sleeves. The scissors. The pancakes he never ate. My dad wasn't the most honest man in town. He was just the one who woke up earliest.
+
+He finally looked up. "Are you scared?" he asked. "Because I am." I took the scissors and sat down next to him. "No," I said. "I'm not scared at all." And for the first time in my life, I got a black balloon.
+````
+
+## FILE: script/balloons.md
+
+````
+# The Balloons (original story, in the style of the two reference videos)
+
+Status: DRAFT, waiting for approval. Nothing is voiced or animated yet.
+
+## Style taken from the references (រចនាប័ទ្មដែលយកតាម)
+
+| ផ្នែក | លក្ខណៈ |
+|---|---|
+| ប្រវែង | ប្រហែល 2:20, បញ្ឈរ 9:16 |
+| ល្បឿននិយាយ | ប្រហែល 2.5 ពាក្យ/វិនាទី |
+| អ្នកនិទាន | "I", ក្មេងនិទានរឿងខ្លួនឯង |
+| ប្រយោគ | ខ្លី សាមញ្ញ អតីតកាល ប្រើ "But", "Then", "Suddenly" |
+| ការបើក | "In this town..." ច្បាប់ចម្លែកមួយ រួចឧទាហរណ៍ ៣ |
+| ដំណើររឿង | ច្បាប់ → ជីវិតធម្មតាដែលលាក់តម្រុយ → រឿងចម្លែក → តាមរក → ការពិត → រំលឹកតម្រុយ → ប្រយោគចុងក្រោយ |
+| Caption | មួយពាក្យម្ដង លោតចេញ នៅពាក់កណ្ដាលខាងក្រោម |
+| រូបភាព | តួអង្គ block រលោង, ពន្លឺកក់ក្ដៅពេលថ្ងៃ, ខៀវងងឹត + ពន្លឺចែងចាំងពេលយប់, vignette, កាត់ shot រាល់ 2-4 វិនាទី |
+
+## Script
+
+**1. Hook (0:00-0:18)**
+In this town, every time you tell a lie, a balloon appears, tied to your wrist.
+A small lie gets a white balloon.
+A secret gets a blue one.
+You can cut the string, but it takes all night.
+And nobody has ever seen what happens when a lie gets too big.
+*(ក្នុងទីក្រុងនេះ ការកុហកម្ដង មានប៉េងប៉ោងមួយចងជាប់ដៃ។)*
+
+**2. Normal life (0:18-0:55)**
+I'm ten.
+My mom has three white balloons, mostly about my drawings.
+My teacher has a blue one she won't talk about.
+But my dad has never had a balloon. Not one. Not ever.
+I tell everyone at school. My dad is the most honest man in town.
+Every morning, he makes me pancakes. He wears long sleeves, even in summer.
+There are always scissors next to the front door.
+And lately he's been really tired. "Just work, buddy," he says. And he smiles.
+*(ជីវិតធម្មតា៖ ប៉ាមិនដែលមានប៉េងប៉ោង។ តម្រុយ៖ អាវដៃវែង កន្ត្រៃ ការហត់។)*
+
+**3. Something strange (0:55-1:22)**
+Then one night, I woke up to a sound. Snip. Snip. Snip.
+It was coming from the garage.
+The clock said three in the morning.
+I grabbed my flashlight and went downstairs.
+The garage door was open, just a little.
+And something black was pressing against the gap.
+*(យប់មួយ សូរកន្ត្រៃពីយានដ្ឋាន។)*
+
+**4. Discovery (1:22-1:48)**
+I pushed the door.
+Balloons. Hundreds of them. Black ones.
+They covered the whole ceiling.
+And in the middle sat my dad, with red marks all over his wrists, cutting another string.
+He didn't see me.
+He was practicing.
+"I'm fine, buddy," he whispered.
+And a new black balloon grew from his hand.
+*(ប៉េងប៉ោងខ្មៅរាប់រយ។ ប៉ាកំពុងហាត់និយាយថា "ប៉ាមិនអីទេ"។)*
+
+**5. Truth and callbacks (1:48-2:05)**
+Then I understood.
+The long sleeves. The scissors. The pancakes he never ate.
+My dad wasn't the most honest man in town.
+He was just the one who woke up earliest.
+*(ប៉ាមិនមែនស្មោះត្រង់បំផុតទេ គាត់គ្រាន់តែភ្ញាក់មុនគេ ដើម្បីកាត់វា។ គាត់ឈឺ។)*
+
+**6. Ending (2:05-2:20)**
+He finally looked up. "Are you scared?" he asked. "Because I am."
+I took the scissors and sat down next to him.
+"No," I said. "I'm not scared at all."
+And for the first time in my life, I got a black balloon.
+*(កូនកុហកលើកដំបូង ដើម្បីឲ្យប៉ាកក់ក្ដៅ។)*
+
+## What we need to make it
+- Voice: a new narrator voice (not a clone of the reference narrator). The references' tone and sound have NOT been heard yet.
+- New sets: bright street, kitchen, bedroom at night, stairs, garage full of balloons.
+- Better characters: hair, painted faces and clothes, smoother lighting, glow, vignette, depth blur.
+````

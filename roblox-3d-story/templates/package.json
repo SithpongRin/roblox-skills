@@ -1,0 +1,23 @@
+{
+  "name": "roblox-3d-story",
+  "private": true,
+  "scripts": {
+    "studio": "remotion studio src/index.tsx",
+    "sound": "python scripts/balloon-audio.py",
+    "render": "remotion render src/index.tsx Balloons out/film.mp4 --crf 19 --gl angle --concurrency 3 --timeout 240000"
+  },
+  "dependencies": {
+    "@react-three/fiber": "9.8.2",
+    "@remotion/cli": "4.0.548",
+    "@remotion/three": "4.0.548",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "remotion": "4.0.548",
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.2",
+    "@types/three": "0.180.0",
+    "typescript": "5.9.3"
+  }
+}
